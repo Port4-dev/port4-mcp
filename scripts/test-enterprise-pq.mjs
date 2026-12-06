@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { execFileSync } from "node:child_process";
+import * as esbuild from "esbuild";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -23,7 +23,6 @@ const BUILD_DIR = path.join(ROOT, ".wrangler", "tmp", "enterprise-pq-test");
 fs.rmSync(BUILD_DIR, { recursive: true, force: true });
 fs.mkdirSync(BUILD_DIR, { recursive: true });
 
-const ESBUILD_BIN = path.join(ROOT, "node_modules", "esbuild", "bin", "esbuild");
 const entries = [
   "src/lib/market-data.ts",
   "src/lib/dns-resolver.ts",
@@ -36,19 +35,14 @@ const entries = [
   "src/lib/health.ts"
 ];
 
-execFileSync(
-  process.execPath,
-  [
-    ESBUILD_BIN,
-    ...entries.map((e) => path.join(ROOT, e)),
-    "--bundle",
-    "--format=esm",
-    "--platform=neutral",
-    "--target=es2022",
-    `--outdir=${BUILD_DIR}`
-  ],
-  { cwd: ROOT, stdio: "pipe" }
-);
+await esbuild.build({
+  entryPoints: entries.map((e) => path.join(ROOT, e)),
+  bundle: true,
+  format: "esm",
+  platform: "neutral",
+  target: "es2022",
+  outdir: BUILD_DIR
+});
 
 const loadMod = (name) => import(pathToFileURL(path.join(BUILD_DIR, `${name}.js`)).href);
 

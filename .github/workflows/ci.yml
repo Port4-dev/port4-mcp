@@ -81,6 +81,8 @@ jobs:
         run: |
           npm ci
           npm --prefix web ci
+      - name: Build Frontend SPA
+        run: npm run build:web
       - name: Run Conformance & Security Suite
         run: npm test
       - name: Run port4-mcp CLI Self-Test

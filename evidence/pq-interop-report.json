@@ -1,6 +1,6 @@
 {
   "schema": "port4.pq-interop-evidence.v1",
-  "generatedAt": "2026-12-06T22:03:10.745Z",
+  "generatedAt": "2026-12-06T22:49:47.730Z",
   "runtime": {
     "nodeVersion": "v24.21.0",
     "opensslVersion": "3.5.8"
@@ -28,7 +28,7 @@
       "category": "FIPS-204-INTEROP",
       "description": "ML-DSA-44: Port4 Web Crypto sign -> OpenSSL node:crypto verify + FIPS 204 sig length (2420B)",
       "status": "PASS",
-      "durationMs": 146.61,
+      "durationMs": 63.27,
       "details": {
         "signatureBytes": 2420,
         "spkiBytes": 1334
@@ -39,7 +39,7 @@
       "category": "FIPS-204-INTEROP",
       "description": "ML-DSA-44: OpenSSL node:crypto sign -> Port4 Web Crypto verifyMlDsa",
       "status": "PASS",
-      "durationMs": 12.7,
+      "durationMs": 13.89,
       "details": {
         "signatureBytes": 2420
       }
@@ -49,7 +49,7 @@
       "category": "FIPS-204-INTEROP",
       "description": "ML-DSA-65: Port4 Web Crypto sign -> OpenSSL node:crypto verify + FIPS 204 sig length (3309B)",
       "status": "PASS",
-      "durationMs": 7.34,
+      "durationMs": 9.05,
       "details": {
         "signatureBytes": 3309,
         "spkiBytes": 1974
@@ -60,7 +60,7 @@
       "category": "FIPS-204-INTEROP",
       "description": "ML-DSA-65: OpenSSL node:crypto sign -> Port4 Web Crypto verifyMlDsa",
       "status": "PASS",
-      "durationMs": 3.98,
+      "durationMs": 7.15,
       "details": {
         "signatureBytes": 3309
       }
@@ -70,7 +70,7 @@
       "category": "FIPS-204-INTEROP",
       "description": "ML-DSA-87: Port4 Web Crypto sign -> OpenSSL node:crypto verify + FIPS 204 sig length (4627B)",
       "status": "PASS",
-      "durationMs": 7.13,
+      "durationMs": 7.58,
       "details": {
         "signatureBytes": 4627,
         "spkiBytes": 2614
@@ -81,7 +81,7 @@
       "category": "FIPS-204-INTEROP",
       "description": "ML-DSA-87: OpenSSL node:crypto sign -> Port4 Web Crypto verifyMlDsa",
       "status": "PASS",
-      "durationMs": 6.34,
+      "durationMs": 6.84,
       "details": {
         "signatureBytes": 4627
       }
@@ -91,7 +91,7 @@
       "category": "FIPS-203-INTEROP",
       "description": "ML-KEM-768: Web Crypto keygen -> OpenSSL encapsulate -> Web Crypto decapsulate (exact 32B shared secret)",
       "status": "PASS",
-      "durationMs": 100.12,
+      "durationMs": 5.43,
       "details": {
         "ciphertextBytes": 1088,
         "sharedSecretBytes": 32
@@ -102,7 +102,7 @@
       "category": "FIPS-203-INTEROP",
       "description": "ML-KEM-768: OpenSSL keygen -> Web Crypto encapsulateBits -> OpenSSL decapsulate (exact 32B shared secret)",
       "status": "PASS",
-      "durationMs": 5.44,
+      "durationMs": 3.41,
       "details": {
         "ciphertextBytes": 1088,
         "sharedSecretBytes": 32
@@ -113,7 +113,7 @@
       "category": "FIPS-203-INTEROP",
       "description": "ML-KEM-1024: Web Crypto keygen -> OpenSSL encapsulate -> Web Crypto decapsulate (exact 32B shared secret)",
       "status": "PASS",
-      "durationMs": 3.65,
+      "durationMs": 3.98,
       "details": {
         "ciphertextBytes": 1568,
         "sharedSecretBytes": 32
@@ -124,7 +124,7 @@
       "category": "FIPS-203-INTEROP",
       "description": "ML-KEM-1024: OpenSSL keygen -> Web Crypto encapsulateBits -> OpenSSL decapsulate (exact 32B shared secret)",
       "status": "PASS",
-      "durationMs": 1.33,
+      "durationMs": 2.03,
       "details": {
         "ciphertextBytes": 1568,
         "sharedSecretBytes": 32
@@ -135,7 +135,7 @@
       "category": "HYBRID-HARDENING",
       "description": "Hybrid Ed25519+ML-DSA-65 rejects cross-domain replay and key-thumbprint substitution",
       "status": "PASS",
-      "durationMs": 12.29,
+      "durationMs": 16.85,
       "details": {}
     },
     {
@@ -143,7 +143,7 @@
       "category": "HYBRID-HARDENING",
       "description": "Hybrid X25519+ML-KEM-768 AEAD rejects tampered ciphertext and swapped envelope metadata",
       "status": "PASS",
-      "durationMs": 13.18,
+      "durationMs": 18.69,
       "details": {}
     }
   ]

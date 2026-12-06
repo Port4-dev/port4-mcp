@@ -15,8 +15,8 @@ import assert from "node:assert/strict";
 import nodeCrypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import * as esbuild from "esbuild";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -26,19 +26,14 @@ const BUILD_DIR = path.join(ROOT, ".wrangler", "tmp", "pq-interop-test");
 fs.rmSync(BUILD_DIR, { recursive: true, force: true });
 fs.mkdirSync(BUILD_DIR, { recursive: true });
 
-execFileSync(
-  process.execPath,
-  [
-    path.join(ROOT, "node_modules", "esbuild", "bin", "esbuild"),
-    path.join(ROOT, "src", "lib", "post-quantum.ts"),
-    "--bundle",
-    "--format=esm",
-    "--platform=neutral",
-    "--target=es2022",
-    `--outdir=${BUILD_DIR}`
-  ],
-  { cwd: ROOT, stdio: "pipe" }
-);
+await esbuild.build({
+  entryPoints: [path.join(ROOT, "src", "lib", "post-quantum.ts")],
+  bundle: true,
+  format: "esm",
+  platform: "neutral",
+  target: "es2022",
+  outdir: BUILD_DIR
+});
 
 const pqMod = await import(pathToFileURL(path.join(BUILD_DIR, "post-quantum.js")).href);
 
