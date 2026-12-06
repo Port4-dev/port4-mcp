@@ -14,6 +14,7 @@ import {
   type HybridSignatureEnvelope,
   type HybridSigningKeyPair,
   type MlDsaAlgorithm,
+  type NoblePqKeyHandle,
   signHybrid,
   signMlDsa,
   verifyHybrid,
@@ -41,7 +42,7 @@ export interface AuditChainEntry {
 
 export type AuditSigner =
   | { alg: "HMAC-SHA256"; keyId: string; secret: string }
-  | { alg: "ML-DSA-65" | "ML-DSA-87"; keyId: string; privateKey: CryptoKey }
+  | { alg: "ML-DSA-65" | "ML-DSA-87"; keyId: string; privateKey: CryptoKey | NoblePqKeyHandle }
   | { alg: "hybrid-ed25519-ml-dsa-65"; keyId: string; keyPair: HybridSigningKeyPair };
 
 export type AuditVerifier =

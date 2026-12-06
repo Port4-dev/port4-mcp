@@ -122,18 +122,16 @@
 		}
 	],
 	"env": {
-		// Strictly isolated staging environment — NEVER shares D1, KV, or Queues with production.
-		// Provision once via:
-		//   wrangler d1 create port4-db-staging
-		//   wrangler kv namespace create TENANT_ROUTING_STAGING
-		//   wrangler queues create port4-metering-staging
-		//   wrangler queues create port4-metering-dlq-staging
-		// Then replace the staging placeholder IDs below before `wrangler deploy --env staging`.
+		// Strictly isolated staging environment backed by dedicated provisioned Cloudflare resources
+		// on account 34eff427e2830dfba1ed210a8ef4d567 (NEVER shares D1, KV, or Queues with production).
 		"staging": {
 			"name": "port4-gateway-staging",
+			"routes": [],
 			"vars": {
 				"ENVIRONMENT": "staging",
 				"APP_URL": "https://staging.port4.dev",
+				"ADMIN_GITHUB_LOGIN": "joro-nimo",
+				"ADMIN_GITHUB_ID": "185346167",
 				"DEMO_AUTH_ENABLED": "true",
 				"FACILITATOR_URL": "https://x402.org/facilitator",
 				"X402_FACILITATOR_URL": "https://x402.org/facilitator",
@@ -154,14 +152,14 @@
 				{
 					"binding": "DB",
 					"database_name": "port4-db-staging",
-					"database_id": "00000000-0000-4000-8000-000000000001",
+					"database_id": "14028c29-be65-4772-b5db-5b64c8d6fb78",
 					"migrations_dir": "migrations"
 				}
 			],
 			"kv_namespaces": [
 				{
 					"binding": "TENANT_ROUTING",
-					"id": "00000000000000000000000000000001"
+					"id": "b80b068dd8b14e56a11aaf018e9dd691"
 				}
 			],
 			"worker_loaders": [

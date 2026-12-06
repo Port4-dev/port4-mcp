@@ -40,7 +40,9 @@ await esbuild.build({
     path.join(ROOT, "src", "lib", "agent-identity.ts"),
     path.join(ROOT, "src", "lib", "policy-engine.ts"),
     path.join(ROOT, "src", "lib", "risk-engine.ts"),
-    path.join(ROOT, "src", "lib", "security-events.ts")
+    path.join(ROOT, "src", "lib", "security-events.ts"),
+    path.join(ROOT, "src", "lib", "financial-ledger.ts"),
+    path.join(ROOT, "src", "lib", "email.ts")
   ],
   bundle: true,
   format: "esm",
@@ -56,6 +58,8 @@ const agentMod = await loadMod("agent-identity");
 const policyMod = await loadMod("policy-engine");
 const riskMod = await loadMod("risk-engine");
 const secEventsMod = await loadMod("security-events");
+const ledgerMod = await loadMod("financial-ledger");
+const emailMod = await loadMod("email");
 
 // Minimal in-memory atomic SQLite-like D1 adapter for testing atomic delegation pre-debit concurrency
 function createAtomicDelegationMockDb(maxSpendAtomic) {
@@ -234,6 +238,189 @@ await secTest(
       { postQuantumOnly: true }
     );
     assert.equal(upgraded?.id, "pq-strict-v1");
+  }
+);
+
+await secTest(
+  "ADV-06",
+  "HIGH",
+  "Policy engine allow rules NEVER authorize requests violating requirePostQuantum, requireVisaTap, blockSimulated, maxRiskScore, or maxDelegationDepth + default-deny mode",
+  async () => {
+    const strictAllowRule = [
+      {
+        id: "allow_enterprise",
+        tenant_id: "t1",
+        name: "Enterprise PQ+TAP Strict Allow",
+        effect: "allow",
+        priority: 10,
+        conditions_json: JSON.stringify({
+          tools: ["market_quote"],
+          allowedNetworks: ["eip155:8453"],
+          requirePostQuantum: true,
+          requireVisaTap: true,
+          blockSimulated: true,
+          maxRiskScore: 30,
+          maxDelegationDepth: 2
+        }),
+        is_active: 1
+      }
+    ];
+
+    const baseValid = {
+      tenantId: "t1",
+      toolName: "market_quote",
+      amountAtomic: "1000",
+      network: "eip155:8453",
+      isPostQuantumAuth: true,
+      tapVerified: true,
+      isSimulatedPayment: false,
+      riskScore: 15,
+      delegationDepth: 1
+    };
+
+    // Valid request satisfies ALL conditions -> allowed under default-deny
+    const ok = policyMod.evaluateZeroTrustPolicy(strictAllowRule, baseValid, { defaultEffect: "deny" });
+    assert.equal(ok.allowed, true);
+    assert.equal(ok.matchedRuleId, "allow_enterprise");
+
+    // Violating ANY single condition must NOT match allow rule -> denied under default-deny
+    const violations = [
+      { ...baseValid, isPostQuantumAuth: false },
+      { ...baseValid, tapVerified: false },
+      { ...baseValid, isSimulatedPayment: true },
+      { ...baseValid, riskScore: 31 },
+      { ...baseValid, delegationDepth: 3 },
+      { ...baseValid, network: "eip155:84532" },
+      { ...baseValid, toolName: "edge_dns_lookup" }
+    ];
+    for (const ctx of violations) {
+      const dec = policyMod.evaluateZeroTrustPolicy(strictAllowRule, ctx, { defaultEffect: "deny" });
+      assert.equal(dec.allowed, false, `Allow rule must reject violating context: ${JSON.stringify(ctx)}`);
+      assert.equal(dec.matchedRuleId, null);
+    }
+
+    // Effect === "deny" with guards triggers when ANY guard is violated, and does NOT trigger when all satisfied
+    const denyGuardRule = [
+      {
+        id: "deny_guard",
+        tenant_id: "t1",
+        name: "Deny non-PQ or high-risk",
+        effect: "deny",
+        priority: 5,
+        conditions_json: JSON.stringify({
+          requirePostQuantum: true,
+          requireVisaTap: true,
+          blockSimulated: true,
+          maxRiskScore: 30,
+          maxDelegationDepth: 2
+        }),
+        is_active: 1
+      }
+    ];
+    assert.equal(policyMod.evaluateZeroTrustPolicy(denyGuardRule, baseValid).allowed, true);
+    assert.equal(policyMod.evaluateZeroTrustPolicy(denyGuardRule, { ...baseValid, isPostQuantumAuth: false }).allowed, false);
+    assert.equal(policyMod.evaluateZeroTrustPolicy(denyGuardRule, { ...baseValid, tapVerified: false }).allowed, false);
+    assert.equal(policyMod.evaluateZeroTrustPolicy(denyGuardRule, { ...baseValid, isSimulatedPayment: true }).allowed, false);
+    assert.equal(policyMod.evaluateZeroTrustPolicy(denyGuardRule, { ...baseValid, riskScore: 45 }).allowed, false);
+    assert.equal(policyMod.evaluateZeroTrustPolicy(denyGuardRule, { ...baseValid, delegationDepth: 4 }).allowed, false);
+  }
+);
+
+await secTest(
+  "ADV-07",
+  "HIGH",
+  "Financial ledger BigInt aggregation avoids 2^53 overflow and chain verifier detects modified, missing, reordered, and cross-tenant events",
+  async () => {
+    // Overflow beyond Number.MAX_SAFE_INTEGER (9007199254740991)
+    const sum = ledgerMod.sumAtomicStrings(["9007199254740993", "9007199254740993", "1000000"]);
+    assert.equal(sum.toString(), "18014398510481986");
+
+    const secret = "ledger_verifier_test_secret_32bytes_minimum_xx";
+    const mkEvent = async (seq, tenantId, prevHash, amountAtomic) => {
+      const base = {
+        id: `fle_${seq}_${tenantId}`,
+        seq,
+        transaction_id: `tx_${seq}`,
+        tenant_id: tenantId,
+        event_type: "settlement_finalized",
+        direction: "credit",
+        amount_atomic: amountAtomic,
+        currency: "USDC",
+        network: "eip155:8453",
+        tx_hash: "0x" + String(seq).repeat(64).slice(0, 64),
+        real_settlement: 1,
+        finality: "finalized",
+        prev_hash: prevHash,
+        metadata_json: "{}",
+        created_at: "2026-12-07T00:00:00.000Z"
+      };
+      const event_hash = await ledgerMod.computeFinancialLedgerEventHash(base);
+      const signature = await cryptoMod.hmacSha256Hex(secret, event_hash);
+      return { ...base, event_hash, signature, signature_alg: "HMAC-SHA256" };
+    };
+
+    const genesis = "0".repeat(64);
+    const e1 = await mkEvent(1, "ten_a", genesis, "9007199254740993");
+    const e2 = await mkEvent(2, "ten_a", e1.event_hash, "9007199254740993");
+    const e3 = await mkEvent(3, "ten_a", e2.event_hash, "1000000");
+
+    // Intact chain passes with exact BigInt sum
+    const ok = await ledgerMod.verifyFinancialLedgerChain([e1, e2, e3], {
+      expectedTenantId: "ten_a",
+      signingSecret: secret
+    });
+    assert.equal(ok.valid, true);
+    assert.equal(ok.finalizedRealAtomic, "18014398510481986");
+
+    // 1. Modified event detected
+    const mod = await ledgerMod.verifyFinancialLedgerChain(
+      [e1, { ...e2, amount_atomic: "9999999999999999" }, e3],
+      { expectedTenantId: "ten_a", signingSecret: secret }
+    );
+    assert.equal(mod.valid, false);
+    assert.ok(mod.violations.some((v) => v.includes("event_hash_modified")));
+
+    // 2. Missing event (gap seq 1 -> seq 3) detected
+    const missing = await ledgerMod.verifyFinancialLedgerChain([e1, e3], {
+      expectedTenantId: "ten_a",
+      signingSecret: secret
+    });
+    assert.equal(missing.valid, false);
+    assert.ok(missing.violations.some((v) => v.includes("missing_seq_gap")));
+
+    // 3. Reordered events (seq 2 before seq 1) detected
+    const reordered = await ledgerMod.verifyFinancialLedgerChain([e2, e1], {
+      expectedTenantId: "ten_a",
+      signingSecret: secret
+    });
+    assert.equal(reordered.valid, false);
+    assert.ok(reordered.violations.some((v) => v.includes("reordered_or_duplicate_seq")));
+
+    // 4. Cross-tenant event injection detected
+    const otherTenant = await mkEvent(1, "ten_evil", genesis, "100");
+    const crossTenant = await ledgerMod.verifyFinancialLedgerChain([e1, otherTenant], {
+      expectedTenantId: "ten_a",
+      signingSecret: secret
+    });
+    assert.equal(crossTenant.valid, false);
+    assert.ok(crossTenant.violations.some((v) => v.includes("cross_tenant_event")));
+  }
+);
+
+await secTest(
+  "ADV-08",
+  "MEDIUM",
+  "CodeQL regression: email validator runs in linear time (ReDoS-immune) and rejects malformed addresses",
+  async () => {
+    const evil = "!@!." + "!.".repeat(5000);
+    const t0 = performance.now();
+    const resolved = emailMod.resolveEmailFrom({ EMAIL_FROM: evil });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(resolved, emailMod.DEFAULT_EMAIL_ACCOUNT);
+    assert.ok(elapsedMs < 20, `Linear-time email check took too long: ${elapsedMs}ms`);
+    assert.equal(emailMod.resolveEmailFrom({ EMAIL_FROM: "ops@port4.dev" }), "ops@port4.dev");
+    assert.equal(emailMod.resolveEmailFrom({ EMAIL_FROM: "bad..email@port4.dev" }), "bad..email@port4.dev");
+    assert.equal(emailMod.resolveEmailFrom({ EMAIL_FROM: "user@bad..domain.com" }), emailMod.DEFAULT_EMAIL_ACCOUNT);
   }
 );
 

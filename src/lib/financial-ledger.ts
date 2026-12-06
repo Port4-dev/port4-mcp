@@ -3,12 +3,13 @@
  *
  * Provides:
  * - Append-only hash-chained financial ledger events distinguishing real vs simulated settlement
- * - Settlement finality tracking (`simulated` | `pending` | `confirmed` | `finalized`)
- * - Automated reconciliation across `transactions`, `usage_rollups`, and `financial_ledger_events`
- * - Refund request creation and admin/tenant resolution workflows
+ * - 8-state settlement finality tracking (`simulated | authorized | pending | confirmed | finalized | failed | reversed | refunded`)
+ * - Pure BigInt atomic-unit aggregation (zero IEEE-754 floating-point arithmetic, zero 2^53 integer overflow)
+ * - Strict chain verification detecting modified, missing/gapped, reordered, duplicate-seq, and cross-tenant events
+ * - Automated reconciliation across `transactions`, `usage_rollups`, `financial_ledger_events`, and `refund_requests`
  */
 
-import { hmacSha256Hex, sha256Hex } from "./crypto";
+import { hmacSha256Hex, sha256Hex, timingSafeEqualString } from "./crypto";
 import { GENESIS_AUDIT_HASH } from "./audit-chain";
 
 export type FinancialEventType =
@@ -65,6 +66,154 @@ export interface FinancialLedgerEventRecord {
   created_at: string;
 }
 
+/**
+ * Sums non-negative integer atomic-unit strings using arbitrary-precision BigInt.
+ * Prevents IEEE-754 floating-point drift and 2^53 safe-integer overflow.
+ */
+export function sumAtomicStrings(values: Iterable<string | number | bigint | null | undefined>): bigint {
+  let total = 0n;
+  for (const val of values) {
+    if (val === null || val === undefined) continue;
+    const str = String(val).trim();
+    if (!/^\d+$/.test(str)) {
+      throw new Error(`Invalid non-negative atomic integer value: '${str}'`);
+    }
+    total += BigInt(str);
+  }
+  return total;
+}
+
+export async function computeFinancialLedgerEventHash(ev: {
+  seq: number;
+  tenant_id: string;
+  transaction_id: string;
+  event_type: string;
+  direction: string;
+  amount_atomic: string;
+  currency: string;
+  network: string;
+  tx_hash: string | null;
+  real_settlement: number;
+  finality: string;
+  prev_hash: string;
+  created_at: string;
+  metadata_json: string;
+}): Promise<string> {
+  const canonical = [
+    String(ev.seq),
+    ev.tenant_id,
+    ev.transaction_id,
+    ev.event_type,
+    ev.direction,
+    ev.amount_atomic,
+    ev.currency,
+    ev.network,
+    ev.tx_hash ?? "",
+    String(ev.real_settlement),
+    ev.finality,
+    ev.prev_hash,
+    ev.created_at,
+    ev.metadata_json
+  ].join("|");
+  return sha256Hex(`port4:fin-ledger:v1:${canonical}`);
+}
+
+export interface LedgerChainVerificationResult {
+  valid: boolean;
+  checkedCount: number;
+  finalizedRealAtomic: string;
+  refundedAtomic: string;
+  violations: string[];
+}
+
+/**
+ * Verifies an ordered sequence of `financial_ledger_events` for:
+ * 1. Cross-tenant injection (if `expectedTenantId` is provided)
+ * 2. Exact contiguous per-tenant sequence numbering (`1, 2, 3, ...` — detects missing, reordered, or duplicate seq)
+ * 3. Cryptographic hash-chain continuity (`prev_hash` matches prior event's `event_hash` or genesis)
+ * 4. Event payload integrity (`event_hash` matches recomputed SHA-256)
+ * 5. HMAC-SHA256 signature authenticity (when `signingSecret` is provided)
+ * 6. Valid non-negative integer `amount_atomic` (BigInt-safe, zero overflow)
+ */
+export async function verifyFinancialLedgerChain(
+  events: FinancialLedgerEventRecord[],
+  options: { expectedTenantId?: string; signingSecret?: string } = {}
+): Promise<LedgerChainVerificationResult> {
+  const violations: string[] = [];
+  let finalizedRealAtomic = 0n;
+  let refundedAtomic = 0n;
+  const stateByTenant = new Map<string, { lastSeq: number; lastHash: string }>();
+
+  for (let i = 0; i < events.length; i++) {
+    const ev = events[i];
+
+    if (options.expectedTenantId && ev.tenant_id !== options.expectedTenantId) {
+      violations.push(
+        `cross_tenant_event_at_index_${i}: expected tenant '${options.expectedTenantId}', found '${ev.tenant_id}'`
+      );
+      continue;
+    }
+
+    if (!/^\d+$/.test(String(ev.amount_atomic))) {
+      violations.push(`invalid_amount_atomic_at_tenant_${ev.tenant_id}_seq_${ev.seq}`);
+      continue;
+    }
+
+    const prevState = stateByTenant.get(ev.tenant_id) ?? {
+      lastSeq: 0,
+      lastHash: GENESIS_AUDIT_HASH
+    };
+
+    const expectedSeq = prevState.lastSeq + 1;
+    if (ev.seq !== expectedSeq) {
+      const kind =
+        ev.seq < expectedSeq ? "reordered_or_duplicate_seq" : "missing_seq_gap";
+      violations.push(
+        `${kind}_at_tenant_${ev.tenant_id}: expected seq ${expectedSeq}, got ${ev.seq}`
+      );
+    }
+
+    if (ev.prev_hash !== prevState.lastHash) {
+      violations.push(`prev_hash_mismatch_at_tenant_${ev.tenant_id}_seq_${ev.seq}`);
+    }
+
+    const recomputed = await computeFinancialLedgerEventHash(ev);
+    if (recomputed !== ev.event_hash) {
+      violations.push(`event_hash_modified_at_tenant_${ev.tenant_id}_seq_${ev.seq}`);
+    }
+
+    if (options.signingSecret) {
+      const expectedSig = await hmacSha256Hex(options.signingSecret, ev.event_hash);
+      const sigOk = await timingSafeEqualString(expectedSig, ev.signature || "");
+      if (!sigOk) {
+        violations.push(`signature_invalid_at_tenant_${ev.tenant_id}_seq_${ev.seq}`);
+      }
+    }
+
+    stateByTenant.set(ev.tenant_id, { lastSeq: ev.seq, lastHash: ev.event_hash });
+
+    const amt = BigInt(ev.amount_atomic);
+    if (
+      ev.real_settlement === 1 &&
+      (ev.finality === "confirmed" || ev.finality === "finalized") &&
+      ev.direction === "credit"
+    ) {
+      finalizedRealAtomic += amt;
+    }
+    if (ev.event_type === "refund_settled") {
+      refundedAtomic += amt;
+    }
+  }
+
+  return {
+    valid: violations.length === 0,
+    checkedCount: events.length,
+    finalizedRealAtomic: finalizedRealAtomic.toString(),
+    refundedAtomic: refundedAtomic.toString(),
+    violations
+  };
+}
+
 export async function appendFinancialLedgerEvent(
   db: D1Database,
   signingSecret: string,
@@ -92,24 +241,22 @@ export async function appendFinancialLedgerEvent(
     const currency = input.currency ?? "USDC";
     const metadataJson = JSON.stringify(input.metadata ?? {});
 
-    const canonical = [
-      String(seq),
-      input.tenantId,
-      input.transactionId,
-      input.eventType,
+    const eventHash = await computeFinancialLedgerEventHash({
+      seq,
+      tenant_id: input.tenantId,
+      transaction_id: input.transactionId,
+      event_type: input.eventType,
       direction,
-      input.amountAtomic,
+      amount_atomic: input.amountAtomic,
       currency,
-      input.network,
-      input.txHash ?? "",
-      input.realSettlement ? "1" : "0",
-      input.finality,
-      prevHash,
-      createdAt,
-      metadataJson
-    ].join("|");
-
-    const eventHash = await sha256Hex(`port4:fin-ledger:v1:${canonical}`);
+      network: input.network,
+      tx_hash: input.txHash ?? null,
+      real_settlement: input.realSettlement ? 1 : 0,
+      finality: input.finality,
+      prev_hash: prevHash,
+      created_at: createdAt,
+      metadata_json: metadataJson
+    });
     const signature = await hmacSha256Hex(signingSecret, eventHash);
 
     try {
@@ -190,6 +337,7 @@ export interface ReconciliationReport {
     finalizedRealAtomic: string;
     refundedAtomic: string;
     chainIntact: boolean;
+    chainViolations: string[];
   };
   refunds: {
     pendingCount: number;
@@ -202,65 +350,34 @@ export interface ReconciliationReport {
 
 /**
  * Reconciles `transactions`, `usage_rollups`, `financial_ledger_events`, and `refund_requests`
- * and verifies the hash-chain integrity of `financial_ledger_events`.
+ * using pure BigInt aggregation (overflow-safe) and strict hash-chain verification.
  */
 export async function reconcileFinancialLedger(
   db: D1Database,
-  tenantId?: string
+  tenantId?: string,
+  signingSecret?: string
 ): Promise<ReconciliationReport> {
   const whereTenant = tenantId ? " WHERE tenant_id = ?" : "";
   const binds = tenantId ? [tenantId] : [];
 
-  const [txAgg, rollupAgg, refundAgg, ledgerRows] = await Promise.all([
+  const [txRows, rollupRows, refundRows, ledgerRows] = await Promise.all([
     db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS verified_count,
-           SUM(CASE WHEN status = 'sandbox_settled' THEN 1 ELSE 0 END) AS simulated_count,
-           COALESCE(SUM(CASE WHEN status = 'settled' THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS verified_atomic,
-           COALESCE(SUM(CASE WHEN status = 'sandbox_settled' THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS simulated_atomic
-         FROM transactions${whereTenant}`
-      )
+      .prepare(`SELECT status, amount_atomic FROM transactions${whereTenant}`)
       .bind(...binds)
-      .first<{
-        verified_count: number | null;
-        simulated_count: number | null;
-        verified_atomic: number | null;
-        simulated_atomic: number | null;
-      }>(),
+      .all<{ status: string; amount_atomic: string }>(),
     db
-      .prepare(
-        `SELECT
-           COALESCE(SUM(call_count), 0) AS total_calls,
-           COALESCE(SUM(sandbox_call_count), 0) AS sandbox_calls,
-           COALESCE(SUM(gross_atomic), 0) AS gross_atomic
-         FROM usage_rollups${whereTenant}`
-      )
+      .prepare(`SELECT call_count, sandbox_call_count, CAST(gross_atomic AS TEXT) AS gross_atomic FROM usage_rollups${whereTenant}`)
       .bind(...binds)
-      .first<{
-        total_calls: number | null;
-        sandbox_calls: number | null;
-        gross_atomic: number | null;
-      }>(),
+      .all<{ call_count: number; sandbox_call_count: number; gross_atomic: string }>(),
     db
-      .prepare(
-        `SELECT
-           SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) AS pending_count,
-           SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS settled_count,
-           COALESCE(SUM(CASE WHEN status = 'settled' THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS settled_atomic
-         FROM refund_requests${whereTenant}`
-      )
+      .prepare(`SELECT status, amount_atomic FROM refund_requests${whereTenant}`)
       .bind(...binds)
-      .first<{
-        pending_count: number | null;
-        settled_count: number | null;
-        settled_atomic: number | null;
-      }>(),
+      .all<{ status: string; amount_atomic: string }>(),
     db
       .prepare(
         `SELECT id, seq, transaction_id, tenant_id, event_type, direction, amount_atomic,
                 currency, network, tx_hash, real_settlement, finality, prev_hash, event_hash,
-                metadata_json, created_at
+                signature, signature_alg, metadata_json, created_at
          FROM financial_ledger_events${whereTenant}
          ORDER BY tenant_id ASC, seq ASC`
       )
@@ -268,56 +385,51 @@ export async function reconcileFinancialLedger(
       .all<FinancialLedgerEventRecord>()
   ]);
 
-  const events = ledgerRows.results ?? [];
-  let chainIntact = true;
-  let finalizedRealAtomic = 0n;
-  let refundedAtomic = 0n;
-  const lastHashByTenant = new Map<string, string>();
-
-  for (const ev of events) {
-    const expectedPrev = lastHashByTenant.get(ev.tenant_id) ?? GENESIS_AUDIT_HASH;
-    if (ev.prev_hash !== expectedPrev) {
-      chainIntact = false;
-    }
-    const canonical = [
-      String(ev.seq),
-      ev.tenant_id,
-      ev.transaction_id,
-      ev.event_type,
-      ev.direction,
-      ev.amount_atomic,
-      ev.currency,
-      ev.network,
-      ev.tx_hash ?? "",
-      String(ev.real_settlement),
-      ev.finality,
-      ev.prev_hash,
-      ev.created_at,
-      ev.metadata_json
-    ].join("|");
-    const recomputed = await sha256Hex(`port4:fin-ledger:v1:${canonical}`);
-    if (recomputed !== ev.event_hash) {
-      chainIntact = false;
-    }
-    lastHashByTenant.set(ev.tenant_id, ev.event_hash);
-
-    const amt = BigInt(ev.amount_atomic || "0");
-    if (ev.real_settlement === 1 && (ev.finality === "confirmed" || ev.finality === "finalized") && ev.direction === "credit") {
-      finalizedRealAtomic += amt;
-    }
-    if (ev.event_type === "refund_settled") {
-      refundedAtomic += amt;
+  let verifiedCount = 0;
+  let simulatedCount = 0;
+  let verifiedAtomic = 0n;
+  let simulatedAtomic = 0n;
+  for (const row of txRows.results ?? []) {
+    const amt = BigInt(row.amount_atomic || "0");
+    if (row.status === "settled") {
+      verifiedCount++;
+      verifiedAtomic += amt;
+    } else if (row.status === "sandbox_settled") {
+      simulatedCount++;
+      simulatedAtomic += amt;
     }
   }
 
-  const verifiedAtomic = BigInt(txAgg?.verified_atomic ?? 0);
-  const simulatedAtomic = BigInt(txAgg?.simulated_atomic ?? 0);
-  const rollupGrossAtomic = BigInt(rollupAgg?.gross_atomic ?? 0);
-  const totalTxAtomic = verifiedAtomic + simulatedAtomic;
+  let totalCalls = 0;
+  let sandboxCalls = 0;
+  let rollupGrossAtomic = 0n;
+  for (const row of rollupRows.results ?? []) {
+    totalCalls += Number(row.call_count ?? 0);
+    sandboxCalls += Number(row.sandbox_call_count ?? 0);
+    rollupGrossAtomic += BigInt(row.gross_atomic || "0");
+  }
 
+  let pendingRefunds = 0;
+  let settledRefunds = 0;
+  let settledRefundAtomic = 0n;
+  for (const row of refundRows.results ?? []) {
+    if (row.status === "pending") pendingRefunds++;
+    if (row.status === "settled") {
+      settledRefunds++;
+      settledRefundAtomic += BigInt(row.amount_atomic || "0");
+    }
+  }
+
+  const events = ledgerRows.results ?? [];
+  const chainCheck = await verifyFinancialLedgerChain(events, {
+    expectedTenantId: tenantId,
+    signingSecret
+  });
+
+  const totalTxAtomic = verifiedAtomic + simulatedAtomic;
   const discrepancies: string[] = [];
-  if (!chainIntact) {
-    discrepancies.push("financial_ledger_events hash chain integrity check failed");
+  if (!chainCheck.valid) {
+    discrepancies.push(...chainCheck.violations);
   }
   if (rollupGrossAtomic > 0n && totalTxAtomic !== rollupGrossAtomic) {
     discrepancies.push(
@@ -329,26 +441,27 @@ export async function reconcileFinancialLedger(
     tenantId: tenantId ?? null,
     checkedAt: new Date().toISOString(),
     transactions: {
-      verifiedCount: txAgg?.verified_count ?? 0,
-      simulatedCount: txAgg?.simulated_count ?? 0,
+      verifiedCount,
+      simulatedCount,
       verifiedAtomic: verifiedAtomic.toString(),
       simulatedAtomic: simulatedAtomic.toString()
     },
     rollups: {
-      totalCalls: rollupAgg?.total_calls ?? 0,
-      sandboxCalls: rollupAgg?.sandbox_calls ?? 0,
+      totalCalls,
+      sandboxCalls,
       grossAtomic: rollupGrossAtomic.toString()
     },
     ledgerEvents: {
       totalEvents: events.length,
-      finalizedRealAtomic: finalizedRealAtomic.toString(),
-      refundedAtomic: refundedAtomic.toString(),
-      chainIntact
+      finalizedRealAtomic: chainCheck.finalizedRealAtomic,
+      refundedAtomic: chainCheck.refundedAtomic,
+      chainIntact: chainCheck.valid,
+      chainViolations: chainCheck.violations
     },
     refunds: {
-      pendingCount: refundAgg?.pending_count ?? 0,
-      settledCount: refundAgg?.settled_count ?? 0,
-      settledAtomic: BigInt(refundAgg?.settled_atomic ?? 0).toString()
+      pendingCount: pendingRefunds,
+      settledCount: settledRefunds,
+      settledAtomic: settledRefundAtomic.toString()
     },
     discrepancies,
     reconciled: discrepancies.length === 0

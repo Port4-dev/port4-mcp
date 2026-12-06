@@ -41,6 +41,8 @@ export interface AppBindings
   ENCRYPTION_KEY_RING_JSON?: string;
   /** Set to "true" to reject legacy unencrypted plaintext secrets at rest. */
   REJECT_PLAINTEXT_SECRETS?: string;
+  /** Set to "true" to enforce default-deny policy mode for tenants without a matching allow rule. */
+  POLICY_DEFAULT_DENY?: string;
   /** Optional verified external destination address to forward inbound joronimo@port4.dev / info@port4.dev mail to. */
   EMAIL_FORWARD_TO?: string;
 }

@@ -62,8 +62,19 @@ jobs:
         with:
           languages: javascript-typescript
       - uses: github/codeql-action/analyze@v3
-      - name: Generate CycloneDX / npm SBOM
-        run: npm sbom --sbom-format cyclonedx > evidence/sbom-worker.json || true
+      - name: Generate CycloneDX SBOMs (Worker & Web)
+        run: |
+          npm ci
+          npm --prefix web ci
+          mkdir -p evidence/sbom
+          npm sbom --sbom-format cyclonedx > evidence/sbom/worker-cyclonedx.json
+          npm --prefix web sbom --sbom-format cyclonedx > evidence/sbom/web-cyclonedx.json
+      - name: Retain CycloneDX SBOM Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: port4-cyclonedx-sbom
+          path: evidence/sbom/*.json
+          retention-days: 90
 
   conformance_and_cli:
     name: Protocol Conformance, Security & CLI Suite
@@ -100,10 +111,10 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             web/package-lock.json
-      - name: Audit Worker Dependencies
-        run: npm audit --audit-level=high || true
-      - name: Audit Web Dependencies
-        run: npm --prefix web audit --audit-level=high || true
+      - name: Audit Production Worker Dependencies (Blocks High/Critical)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Audit Production Web Dependencies (Blocks High/Critical)
+        run: npm --prefix web audit --omit=dev --audit-level=high
 
   local_workerd_e2e:
     name: Local Workerd E2E Suite

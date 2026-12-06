@@ -10,8 +10,33 @@
  * - Honest Blockchain Settlement Abstraction distinguishing gateway PQ trust from L1/L2 settlement signatures
  */
 
+import { ml_dsa44, ml_dsa65, ml_dsa87 } from "@noble/post-quantum/ml-dsa.js";
+import { ml_kem768, ml_kem1024 } from "@noble/post-quantum/ml-kem.js";
+
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
+
+const NOBLE_ML_DSA = {
+  "ML-DSA-44": ml_dsa44,
+  "ML-DSA-65": ml_dsa65,
+  "ML-DSA-87": ml_dsa87
+} as const;
+
+const NOBLE_ML_KEM = {
+  "ML-KEM-768": ml_kem768,
+  "ML-KEM-1024": ml_kem1024
+} as const;
+
+export interface NoblePqKeyHandle {
+  readonly __noblePq: true;
+  readonly algorithm: MlDsaAlgorithm | MlKemAlgorithm;
+  readonly publicKey: Uint8Array;
+  readonly secretKey: Uint8Array;
+}
+
+function isNoblePqHandle(key: unknown): key is NoblePqKeyHandle {
+  return Boolean(key && typeof key === "object" && (key as { __noblePq?: boolean }).__noblePq === true);
+}
 
 export type MlDsaAlgorithm = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
 export type MlKemAlgorithm = "ML-KEM-768" | "ML-KEM-1024";
@@ -188,45 +213,71 @@ export interface MlDsaKeyPairExport {
 export async function generateMlDsaKeyPair(
   algorithm: MlDsaAlgorithm = "ML-DSA-65"
 ): Promise<{
-  keyPair: CryptoKeyPair;
+  keyPair: CryptoKeyPair | { publicKey: NoblePqKeyHandle; privateKey: NoblePqKeyHandle };
   exported: MlDsaKeyPairExport;
 }> {
-  const keyPair = (await crypto.subtle.generateKey(
-    { name: algorithm } as Parameters<SubtleCrypto["generateKey"]>[0],
-    true,
-    ["sign", "verify"]
-  )) as CryptoKeyPair;
+  try {
+    const keyPair = (await crypto.subtle.generateKey(
+      { name: algorithm } as Parameters<SubtleCrypto["generateKey"]>[0],
+      true,
+      ["sign", "verify"]
+    )) as CryptoKeyPair;
 
-  const [publicKeyJwk, privateKeyJwk] = (await Promise.all([
-    crypto.subtle.exportKey("jwk", keyPair.publicKey),
-    crypto.subtle.exportKey("jwk", keyPair.privateKey)
-  ])) as [JsonWebKey & { kty: string; alg?: string; pub?: string }, JsonWebKey];
+    const [publicKeyJwk, privateKeyJwk] = (await Promise.all([
+      crypto.subtle.exportKey("jwk", keyPair.publicKey),
+      crypto.subtle.exportKey("jwk", keyPair.privateKey)
+    ])) as [JsonWebKey & { kty: string; alg?: string; pub?: string }, JsonWebKey];
 
-  const canonical = JSON.stringify({
-    alg: algorithm,
-    kty: publicKeyJwk.kty,
-    pub: publicKeyJwk.pub ?? ""
-  });
-  const thumbDigest = await crypto.subtle.digest("SHA-256", encoder.encode(canonical));
-  const thumbprint = bytesToBase64Url(new Uint8Array(thumbDigest));
+    const canonical = JSON.stringify({
+      alg: algorithm,
+      kty: publicKeyJwk.kty,
+      pub: publicKeyJwk.pub ?? ""
+    });
+    const thumbDigest = await crypto.subtle.digest("SHA-256", encoder.encode(canonical));
+    const thumbprint = bytesToBase64Url(new Uint8Array(thumbDigest));
 
-  return {
-    keyPair,
-    exported: {
-      algorithm,
-      publicKeyJwk,
-      privateKeyJwk,
-      thumbprint
-    }
-  };
+    return {
+      keyPair,
+      exported: {
+        algorithm,
+        publicKeyJwk,
+        privateKeyJwk,
+        thumbprint
+      }
+    };
+  } catch {
+    // Audited @noble/post-quantum NIST FIPS 204 runtime fallback for Cloudflare Workerd
+    const impl = NOBLE_ML_DSA[algorithm];
+    const { publicKey, secretKey } = impl.keygen();
+    const pubB64 = bytesToBase64Url(publicKey);
+    const privB64 = bytesToBase64Url(secretKey);
+    const publicKeyJwk = { kty: "AKP", alg: algorithm, pub: pubB64 } as JsonWebKey & {
+      kty: string;
+      alg?: string;
+      pub?: string;
+    };
+    const privateKeyJwk = { kty: "AKP", alg: algorithm, pub: pubB64, priv: privB64 } as JsonWebKey;
+    const canonical = JSON.stringify({ alg: algorithm, kty: "AKP", pub: pubB64 });
+    const thumbDigest = await crypto.subtle.digest("SHA-256", encoder.encode(canonical));
+    const thumbprint = bytesToBase64Url(new Uint8Array(thumbDigest));
+    const handle: NoblePqKeyHandle = { __noblePq: true, algorithm, publicKey, secretKey };
+    return {
+      keyPair: { publicKey: handle, privateKey: handle },
+      exported: { algorithm, publicKeyJwk, privateKeyJwk, thumbprint }
+    };
+  }
 }
 
 export async function signMlDsa(
   algorithm: MlDsaAlgorithm,
-  privateKey: CryptoKey,
+  privateKey: CryptoKey | NoblePqKeyHandle,
   message: Uint8Array | string
 ): Promise<string> {
   const data = typeof message === "string" ? encoder.encode(message) : message;
+  if (isNoblePqHandle(privateKey)) {
+    const sig = NOBLE_ML_DSA[algorithm].sign(data, privateKey.secretKey);
+    return bytesToBase64Url(sig);
+  }
   const sig = await crypto.subtle.sign(
     { name: algorithm } as Parameters<SubtleCrypto["sign"]>[0],
     privateKey,
@@ -237,26 +288,44 @@ export async function signMlDsa(
 
 export async function verifyMlDsa(
   algorithm: MlDsaAlgorithm,
-  publicKey: CryptoKey | JsonWebKey,
+  publicKey: CryptoKey | NoblePqKeyHandle | JsonWebKey,
   message: Uint8Array | string,
   signatureBase64Url: string
 ): Promise<boolean> {
   try {
-    const key =
-      publicKey instanceof CryptoKey
-        ? publicKey
-        : await crypto.subtle.importKey(
-            "jwk",
-            publicKey,
-            { name: algorithm } as Parameters<SubtleCrypto["importKey"]>[2],
-            false,
-            ["verify"]
-          );
     const data = typeof message === "string" ? encoder.encode(message) : message;
     const sig = base64UrlToBytes(signatureBase64Url);
+
+    if (isNoblePqHandle(publicKey)) {
+      return NOBLE_ML_DSA[algorithm].verify(sig, data, publicKey.publicKey);
+    }
+
+    if (!(publicKey instanceof CryptoKey)) {
+      try {
+        const key = await crypto.subtle.importKey(
+          "jwk",
+          publicKey,
+          { name: algorithm } as Parameters<SubtleCrypto["importKey"]>[2],
+          false,
+          ["verify"]
+        );
+        return await crypto.subtle.verify(
+          { name: algorithm } as Parameters<SubtleCrypto["verify"]>[0],
+          key,
+          toArrayBuffer(sig),
+          toArrayBuffer(data)
+        );
+      } catch {
+        const pubField = (publicKey as JsonWebKey & { pub?: string }).pub;
+        if (typeof pubField !== "string" || pubField.length === 0) return false;
+        const pubBytes = base64UrlToBytes(pubField);
+        return NOBLE_ML_DSA[algorithm].verify(sig, data, pubBytes);
+      }
+    }
+
     return await crypto.subtle.verify(
       { name: algorithm } as Parameters<SubtleCrypto["verify"]>[0],
-      key,
+      publicKey,
       toArrayBuffer(sig),
       toArrayBuffer(data)
     );
@@ -273,7 +342,7 @@ export interface HybridSigningKeyPair {
   suite: "pq-hybrid-v1";
   mlDsaAlg: MlDsaAlgorithm;
   classical: CryptoKeyPair;
-  pq: CryptoKeyPair;
+  pq: CryptoKeyPair | { publicKey: NoblePqKeyHandle; privateKey: NoblePqKeyHandle };
   publicBundle: HybridPublicKeyBundle;
 }
 
@@ -432,7 +501,7 @@ interface SubtleCryptoWithKem extends SubtleCrypto {
 export interface HybridKemKeyPair {
   kemAlg: MlKemAlgorithm;
   classical: CryptoKeyPair;
-  pq: CryptoKeyPair;
+  pq: CryptoKeyPair | { publicKey: NoblePqKeyHandle; privateKey: NoblePqKeyHandle };
   publicBundle: {
     kemAlg: MlKemAlgorithm;
     x25519PublicJwk: JsonWebKey;
@@ -453,30 +522,41 @@ export interface HybridSealedEnvelope {
 export async function generateHybridKemKeyPair(
   kemAlg: MlKemAlgorithm = "ML-KEM-768"
 ): Promise<HybridKemKeyPair> {
-  const [classical, pq] = (await Promise.all([
-    crypto.subtle.generateKey({ name: "X25519" }, true, ["deriveBits"]),
-    crypto.subtle.generateKey(
+  const classical = (await crypto.subtle.generateKey({ name: "X25519" }, true, [
+    "deriveBits"
+  ])) as CryptoKeyPair;
+  const x25519PublicJwk = (await crypto.subtle.exportKey("jwk", classical.publicKey)) as JsonWebKey;
+
+  try {
+    const pq = (await crypto.subtle.generateKey(
       { name: kemAlg } as Parameters<SubtleCrypto["generateKey"]>[0],
       true,
       ["encapsulateBits", "decapsulateBits"] as unknown as Parameters<SubtleCrypto["generateKey"]>[2]
-    )
-  ])) as [CryptoKeyPair, CryptoKeyPair];
-
-  const [x25519PublicJwk, mlKemPublicJwk] = (await Promise.all([
-    crypto.subtle.exportKey("jwk", classical.publicKey),
-    crypto.subtle.exportKey("jwk", pq.publicKey)
-  ])) as [JsonWebKey, JsonWebKey];
-
-  return {
-    kemAlg,
-    classical,
-    pq,
-    publicBundle: {
+    )) as CryptoKeyPair;
+    const mlKemPublicJwk = (await crypto.subtle.exportKey("jwk", pq.publicKey)) as JsonWebKey;
+    return {
       kemAlg,
-      x25519PublicJwk,
-      mlKemPublicJwk
-    }
-  };
+      classical,
+      pq,
+      publicBundle: { kemAlg, x25519PublicJwk, mlKemPublicJwk }
+    };
+  } catch {
+    // Audited @noble/post-quantum NIST FIPS 203 runtime fallback for Cloudflare Workerd
+    const impl = NOBLE_ML_KEM[kemAlg];
+    const { publicKey, secretKey } = impl.keygen();
+    const mlKemPublicJwk = {
+      kty: "AKP",
+      alg: kemAlg,
+      pub: bytesToBase64Url(publicKey)
+    } as JsonWebKey;
+    const handle: NoblePqKeyHandle = { __noblePq: true, algorithm: kemAlg, publicKey, secretKey };
+    return {
+      kemAlg,
+      classical,
+      pq: { publicKey: handle, privateKey: handle },
+      publicBundle: { kemAlg, x25519PublicJwk, mlKemPublicJwk }
+    };
+  }
 }
 
 async function combineHybridSecretsToAesKey(
@@ -523,42 +603,58 @@ export async function hybridSealMessage(
     ["deriveBits"]
   )) as CryptoKeyPair;
 
-  const [recipientX25519Pub, recipientMlKemPub, ephemeralX25519PublicJwk] = await Promise.all([
+  const [recipientX25519Pub, ephemeralX25519PublicJwk] = await Promise.all([
     crypto.subtle.importKey("jwk", recipientPublic.x25519PublicJwk, { name: "X25519" }, false, []),
-    crypto.subtle.importKey(
+    crypto.subtle.exportKey("jwk", ephemeralX25519.publicKey) as Promise<JsonWebKey>
+  ]);
+
+  const x25519Bits = await crypto.subtle.deriveBits(
+    { name: "X25519", public: recipientX25519Pub } as unknown as Parameters<
+      SubtleCrypto["deriveBits"]
+    >[0],
+    ephemeralX25519.privateKey,
+    256
+  );
+
+  let mlKemCiphertextBytes: Uint8Array;
+  let mlKemSharedKey: ArrayBuffer;
+  try {
+    const recipientMlKemPub = await crypto.subtle.importKey(
       "jwk",
       recipientPublic.mlKemPublicJwk,
       { name: recipientPublic.kemAlg } as Parameters<SubtleCrypto["importKey"]>[2],
       false,
       ["encapsulateBits"] as unknown as Parameters<SubtleCrypto["importKey"]>[4]
-    ),
-    crypto.subtle.exportKey("jwk", ephemeralX25519.publicKey) as Promise<JsonWebKey>
-  ]);
-
-  const [x25519Bits, kemResult] = await Promise.all([
-    crypto.subtle.deriveBits(
-      { name: "X25519", public: recipientX25519Pub } as unknown as Parameters<
-        SubtleCrypto["deriveBits"]
-      >[0],
-      ephemeralX25519.privateKey,
-      256
-    ),
-    subtleKem.encapsulateBits({ name: recipientPublic.kemAlg }, recipientMlKemPub)
-  ]);
+    );
+    const kemResult = await subtleKem.encapsulateBits(
+      { name: recipientPublic.kemAlg },
+      recipientMlKemPub
+    );
+    mlKemCiphertextBytes = new Uint8Array(kemResult.ciphertext);
+    mlKemSharedKey = kemResult.sharedKey;
+  } catch {
+    const pubField = (recipientPublic.mlKemPublicJwk as JsonWebKey & { pub?: string }).pub;
+    if (typeof pubField !== "string" || pubField.length === 0) {
+      throw new Error("Missing ML-KEM public key material in JWK.");
+    }
+    const encap = NOBLE_ML_KEM[recipientPublic.kemAlg].encapsulate(base64UrlToBytes(pubField));
+    mlKemCiphertextBytes = encap.cipherText;
+    mlKemSharedKey = toArrayBuffer(encap.sharedSecret);
+  }
 
   const salt = new Uint8Array(16);
   const iv = new Uint8Array(12);
   crypto.getRandomValues(salt);
   crypto.getRandomValues(iv);
 
-  const mlKemCiphertextB64 = bytesToBase64Url(new Uint8Array(kemResult.ciphertext));
+  const mlKemCiphertextB64 = bytesToBase64Url(mlKemCiphertextBytes);
   const aad = encoder.encode(
     `port4:hybrid-kem-aad:v1:${recipientPublic.kemAlg}:${ephemeralX25519PublicJwk.x ?? ""}:${mlKemCiphertextB64}`
   );
 
   const aesKey = await combineHybridSecretsToAesKey(
     x25519Bits,
-    kemResult.sharedKey,
+    mlKemSharedKey,
     salt,
     recipientPublic.kemAlg
   );
@@ -599,20 +695,28 @@ export async function hybridOpenMessage(
   );
   const mlKemCt = base64UrlToBytes(envelope.mlKemCiphertext);
 
-  const [x25519Bits, mlKemBits] = await Promise.all([
-    crypto.subtle.deriveBits(
-      { name: "X25519", public: ephemeralX25519Pub } as unknown as Parameters<
-        SubtleCrypto["deriveBits"]
-      >[0],
-      recipientKeyPair.classical.privateKey,
-      256
-    ),
-    subtleKem.decapsulateBits(
+  const x25519Bits = await crypto.subtle.deriveBits(
+    { name: "X25519", public: ephemeralX25519Pub } as unknown as Parameters<
+      SubtleCrypto["deriveBits"]
+    >[0],
+    recipientKeyPair.classical.privateKey,
+    256
+  );
+
+  let mlKemBits: ArrayBuffer;
+  if (isNoblePqHandle(recipientKeyPair.pq.privateKey)) {
+    const shared = NOBLE_ML_KEM[recipientKeyPair.kemAlg].decapsulate(
+      mlKemCt,
+      recipientKeyPair.pq.privateKey.secretKey
+    );
+    mlKemBits = toArrayBuffer(shared);
+  } else {
+    mlKemBits = await subtleKem.decapsulateBits(
       { name: recipientKeyPair.kemAlg },
       recipientKeyPair.pq.privateKey,
       toArrayBuffer(mlKemCt)
-    )
-  ]);
+    );
+  }
 
   const salt = base64UrlToBytes(envelope.salt);
   const iv = base64UrlToBytes(envelope.iv);

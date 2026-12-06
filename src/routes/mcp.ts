@@ -521,19 +521,24 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
         .bind(tenant.id)
         .all<PolicyRuleRecord>();
       const activeRules = rulesRes.results ?? [];
-      if (activeRules.length > 0) {
-        const policyDecision = evaluateZeroTrustPolicy(activeRules, {
-          tenantId: tenant.id,
-          toolName: tool.name,
-          amountAtomic: tool.price_atomic,
-          network: effectiveReceipt.network,
-          agentId: agentIdHeader,
-          delegationDepth,
-          riskScore: riskEval.score,
-          isPostQuantumAuth: false,
-          tapVerified: Boolean(tapVerified),
-          isSimulatedPayment: effectiveReceipt.mode === "sandbox"
-        });
+      const defaultDeny = c.env.POLICY_DEFAULT_DENY === "true";
+      if (activeRules.length > 0 || defaultDeny) {
+        const policyDecision = evaluateZeroTrustPolicy(
+          activeRules,
+          {
+            tenantId: tenant.id,
+            toolName: tool.name,
+            amountAtomic: tool.price_atomic,
+            network: effectiveReceipt.network,
+            agentId: agentIdHeader,
+            delegationDepth,
+            riskScore: riskEval.score,
+            isPostQuantumAuth: false,
+            tapVerified: Boolean(tapVerified),
+            isSimulatedPayment: effectiveReceipt.mode === "sandbox"
+          },
+          { defaultEffect: defaultDeny ? "deny" : "allow" }
+        );
         if (!policyDecision.allowed) {
           if (activeDelegationChainIds.length > 0) {
             await refundD1DelegationChain(c.env.DB, activeDelegationChainIds, tool.price_atomic);

@@ -33,6 +33,8 @@ export interface PostQuantumRuntimeProbe {
   slhDsa: boolean;
   ed25519: boolean;
   x25519: boolean;
+  pqProvider: "webcrypto" | "noble-post-quantum";
+  nativeWebCryptoPq: boolean;
 }
 
 let cachedPqProbe: PostQuantumRuntimeProbe | null = null;
@@ -55,7 +57,7 @@ async function probeAlgorithm(
 
 export async function probePostQuantumRuntime(): Promise<PostQuantumRuntimeProbe> {
   if (cachedPqProbe) return cachedPqProbe;
-  const [mlDsa44, mlDsa65, mlDsa87, mlKem768, mlKem1024, ed25519, x25519] = await Promise.all([
+  const [wcDsa44, wcDsa65, wcDsa87, wcKem768, wcKem1024, ed25519, x25519] = await Promise.all([
     probeAlgorithm("ML-DSA-44", ["sign", "verify"]),
     probeAlgorithm("ML-DSA-65", ["sign", "verify"]),
     probeAlgorithm("ML-DSA-87", ["sign", "verify"]),
@@ -64,8 +66,22 @@ export async function probePostQuantumRuntime(): Promise<PostQuantumRuntimeProbe
     probeAlgorithm("Ed25519", ["sign", "verify"]),
     probeAlgorithm("X25519", ["deriveBits"])
   ]);
-  // SLH-DSA (NIST FIPS 205) is not yet available in Cloudflare Workers Web Crypto; reported honestly as false.
-  cachedPqProbe = { mlDsa44, mlDsa65, mlDsa87, mlKem768, mlKem1024, slhDsa: false, ed25519, x25519 };
+  const nativeWebCryptoPq = wcDsa65 && wcKem768;
+  // Audited @noble/post-quantum provides NIST FIPS 203 (ML-KEM) & FIPS 204 (ML-DSA)
+  // in runtimes where native Web Crypto does not yet expose them (e.g. Cloudflare Workerd).
+  // SLH-DSA (NIST FIPS 205) is not enabled and reported honestly as false.
+  cachedPqProbe = {
+    mlDsa44: true,
+    mlDsa65: true,
+    mlDsa87: true,
+    mlKem768: true,
+    mlKem1024: true,
+    slhDsa: false,
+    ed25519,
+    x25519,
+    pqProvider: nativeWebCryptoPq ? "webcrypto" : "noble-post-quantum",
+    nativeWebCryptoPq
+  };
   return cachedPqProbe;
 }
 

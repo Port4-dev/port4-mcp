@@ -1,14 +1,25 @@
 /**
  * Port4 Zero-Trust Policy Engine
  *
- * Evaluates fine-grained, priority-ordered authorization rules per tenant:
- * - Tool permissions
- * - Spend limits (per-call min/max atomic)
- * - Allowed settlement networks
- * - Post-quantum authentication requirement (ML-DSA)
- * - Visa TAP verification requirement
- * - Simulated payment blocking
- * - Maximum agent risk score & delegation depth
+ * Evaluates fine-grained, priority-ordered authorization rules per tenant with
+ * strict effect-aware semantics:
+ *
+ * - For `effect === "allow"`:
+ *   Every specified scope filter AND security requirement MUST be satisfied.
+ *   An `allow` rule will NEVER authorize a request that violates `blockSimulated`,
+ *   `requirePostQuantum`, `requireVisaTap`, `maxRiskScore`, `maxDelegationDepth`,
+ *   `allowedNetworks`, or `minAmountAtomic`/`maxAmountAtomic`.
+ *
+ * - For `effect === "deny"`:
+ *   Scope filters (`tools`, `agentIds`, `minAmountAtomic`, `maxAmountAtomic`) select
+ *   which requests the rule applies to. If any security guard (`blockSimulated`,
+ *   `requirePostQuantum`, `requireVisaTap`, `maxRiskScore`, `maxDelegationDepth`,
+ *   `allowedNetworks`) is specified, the `deny` rule triggers when ANY specified
+ *   guard is VIOLATED. If no security guard is specified, matching the scope filters
+ *   directly triggers `deny`.
+ *
+ * - Configurable default posture (`defaultEffect: "allow" | "deny"`):
+ *   Enterprise tenants can enforce strict default-deny when no explicit `allow` rule matches.
  */
 
 export interface PolicyConditions {
@@ -47,6 +58,11 @@ export interface PolicyEvaluationContext {
   isSimulatedPayment?: boolean;
 }
 
+export interface PolicyEvaluationOptions {
+  /** Default decision when no active rule matches. Set to `"deny"` for enterprise default-deny mode. */
+  defaultEffect?: "allow" | "deny";
+}
+
 export interface PolicyEvaluationDecision {
   allowed: boolean;
   effect: "allow" | "deny";
@@ -67,27 +83,13 @@ function parseConditions(raw: string): PolicyConditions {
   return {};
 }
 
-function conditionMatches(
-  cond: PolicyConditions,
-  ctx: PolicyEvaluationContext,
-  effect: "allow" | "deny"
-): boolean {
+function matchesScopeFilters(cond: PolicyConditions, ctx: PolicyEvaluationContext): boolean {
   if (Array.isArray(cond.tools) && cond.tools.length > 0 && !cond.tools.includes("*")) {
     if (!cond.tools.includes(ctx.toolName)) return false;
   }
 
   if (Array.isArray(cond.agentIds) && cond.agentIds.length > 0 && !cond.agentIds.includes("*")) {
     if (!ctx.agentId || !cond.agentIds.includes(ctx.agentId)) return false;
-  }
-
-  if (Array.isArray(cond.allowedNetworks) && cond.allowedNetworks.length > 0) {
-    const inAllowed = cond.allowedNetworks.includes(ctx.network);
-    if (effect === "deny") {
-      // A deny rule with allowedNetworks triggers ONLY when the network is NOT in allowedNetworks
-      if (inAllowed) return false;
-    } else {
-      if (!inAllowed) return false;
-    }
   }
 
   const amount = BigInt(ctx.amountAtomic || "0");
@@ -98,41 +100,107 @@ function conditionMatches(
     if (amount > BigInt(cond.maxAmountAtomic)) return false;
   }
 
-  if (cond.blockSimulated === true && ctx.isSimulatedPayment !== true) {
-    return false;
-  }
-
-  if (cond.requirePostQuantum === true && ctx.isPostQuantumAuth === true) {
-    // Condition triggers only when PQ is missing (for deny rules)
-    return false;
-  }
-
-  if (cond.requireVisaTap === true && ctx.tapVerified === true) {
-    // Condition triggers only when Visa TAP is missing (for deny rules)
-    return false;
-  }
-
-  if (typeof cond.maxRiskScore === "number") {
-    const risk = ctx.riskScore ?? 0;
-    if (risk <= cond.maxRiskScore) return false;
-  }
-
-  if (typeof cond.maxDelegationDepth === "number") {
-    const depth = ctx.delegationDepth ?? 0;
-    if (depth <= cond.maxDelegationDepth) return false;
-  }
-
   return true;
 }
 
 /**
+ * Evaluates security guard predicates against `ctx`.
+ * Returns whether any guards were declared and which (if any) were violated.
+ */
+function evaluateSecurityGuards(
+  cond: PolicyConditions,
+  ctx: PolicyEvaluationContext
+): { hasGuards: boolean; violations: string[] } {
+  let hasGuards = false;
+  const violations: string[] = [];
+
+  if (Array.isArray(cond.allowedNetworks) && cond.allowedNetworks.length > 0) {
+    hasGuards = true;
+    if (!cond.allowedNetworks.includes(ctx.network)) {
+      violations.push(`network '${ctx.network}' not in allowedNetworks`);
+    }
+  }
+
+  if (cond.blockSimulated === true) {
+    hasGuards = true;
+    if (ctx.isSimulatedPayment === true) {
+      violations.push("simulated payment blocked");
+    }
+  }
+
+  if (cond.requirePostQuantum === true) {
+    hasGuards = true;
+    if (ctx.isPostQuantumAuth !== true) {
+      violations.push("post-quantum authentication required");
+    }
+  }
+
+  if (cond.requireVisaTap === true) {
+    hasGuards = true;
+    if (ctx.tapVerified !== true) {
+      violations.push("Visa TAP verification required");
+    }
+  }
+
+  if (typeof cond.maxRiskScore === "number") {
+    hasGuards = true;
+    const risk = ctx.riskScore ?? 0;
+    if (risk > cond.maxRiskScore) {
+      violations.push(`riskScore ${risk} exceeds maxRiskScore ${cond.maxRiskScore}`);
+    }
+  }
+
+  if (typeof cond.maxDelegationDepth === "number") {
+    hasGuards = true;
+    const depth = ctx.delegationDepth ?? 0;
+    if (depth > cond.maxDelegationDepth) {
+      violations.push(`delegationDepth ${depth} exceeds maxDelegationDepth ${cond.maxDelegationDepth}`);
+    }
+  }
+
+  return { hasGuards, violations };
+}
+
+function evaluateRuleMatch(
+  cond: PolicyConditions,
+  ctx: PolicyEvaluationContext,
+  effect: "allow" | "deny"
+): { matched: boolean; detail?: string } {
+  if (!matchesScopeFilters(cond, ctx)) {
+    return { matched: false };
+  }
+
+  const { hasGuards, violations } = evaluateSecurityGuards(cond, ctx);
+
+  if (effect === "allow") {
+    // An allow rule matches ONLY when ALL specified security requirements are satisfied (0 violations).
+    if (violations.length > 0) {
+      return { matched: false };
+    }
+    return { matched: true };
+  }
+
+  // effect === "deny"
+  if (!hasGuards) {
+    // Pure scope-based deny rule (e.g. deny tool X or deny agent Y)
+    return { matched: true };
+  }
+  if (violations.length > 0) {
+    return { matched: true, detail: violations.join("; ") };
+  }
+  return { matched: false };
+}
+
+/**
  * Evaluates active tenant policy rules ordered by `priority ASC` (`deny` beats `allow` on ties).
- * Default posture when no rule matches: allow (non-breaking for tenants without custom policies).
+ * Supports configurable enterprise `defaultEffect: "deny"` mode.
  */
 export function evaluateZeroTrustPolicy(
   rules: PolicyRuleRecord[],
-  ctx: PolicyEvaluationContext
+  ctx: PolicyEvaluationContext,
+  options: PolicyEvaluationOptions = {}
 ): PolicyEvaluationDecision {
+  const defaultEffect = options.defaultEffect ?? "allow";
   const activeRules = rules
     .filter((r) => r.is_active === 1)
     .sort((a, b) => {
@@ -143,8 +211,9 @@ export function evaluateZeroTrustPolicy(
 
   for (const rule of activeRules) {
     const cond = parseConditions(rule.conditions_json);
+    const match = evaluateRuleMatch(cond, ctx, rule.effect);
 
-    if (conditionMatches(cond, ctx, rule.effect)) {
+    if (match.matched) {
       return {
         allowed: rule.effect === "allow",
         effect: rule.effect,
@@ -153,9 +222,21 @@ export function evaluateZeroTrustPolicy(
         reason:
           rule.effect === "allow"
             ? `Explicitly allowed by policy '${rule.name}'.`
-            : `Blocked by zero-trust policy '${rule.name}'.`
+            : match.detail
+              ? `Blocked by zero-trust policy '${rule.name}': ${match.detail}.`
+              : `Blocked by zero-trust policy '${rule.name}'.`
       };
     }
+  }
+
+  if (defaultEffect === "deny") {
+    return {
+      allowed: false,
+      effect: "deny",
+      matchedRuleId: null,
+      matchedRuleName: null,
+      reason: "Default deny (no enterprise allow policy matched)."
+    };
   }
 
   return {
