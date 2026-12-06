@@ -2,7 +2,18 @@ import type { AppBindings } from "../types";
 
 export const DEFAULT_EMAIL_ACCOUNT = "joronimo@port4.dev";
 
-const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+function isValidEmailAddress(value: string): boolean {
+  if (value.length === 0 || value.length > 254 || /\s/.test(value)) return false;
+  const atIdx = value.indexOf("@");
+  if (atIdx <= 0 || atIdx !== value.lastIndexOf("@")) return false;
+  const local = value.slice(0, atIdx);
+  const domain = value.slice(atIdx + 1);
+  if (local.length > 64 || domain.length < 3 || domain.startsWith(".") || domain.endsWith(".")) {
+    return false;
+  }
+  const dotIdx = domain.lastIndexOf(".");
+  return dotIdx > 0 && dotIdx < domain.length - 1 && !domain.includes("..");
+}
 
 function escapeHtml(input: string): string {
   return input
@@ -15,7 +26,7 @@ function escapeHtml(input: string): string {
 
 export function resolveEmailFrom(env: AppBindings): string {
   const configured = env.EMAIL_FROM?.trim();
-  return configured && EMAIL_RE.test(configured) ? configured : DEFAULT_EMAIL_ACCOUNT;
+  return configured && isValidEmailAddress(configured) ? configured : DEFAULT_EMAIL_ACCOUNT;
 }
 
 export interface SendEmailInput {
@@ -273,7 +284,7 @@ export async function handleInboundEmail(
   }
 
   const forwardTo = env.EMAIL_FORWARD_TO?.trim();
-  if (forwardTo && EMAIL_RE.test(forwardTo)) {
+  if (forwardTo && isValidEmailAddress(forwardTo)) {
     const forwardHeaders = new Headers();
     forwardHeaders.set("X-Port4-Mailbox", normalizedMailbox);
     forwardHeaders.set("X-Original-Recipient", recipient);

@@ -79,14 +79,14 @@ console.log("Port4 Enterprise & Post-Quantum Cryptographic Verification Suite\n"
 await test("MarketData: aggregates multi-provider median with source attribution", async () => {
   const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
   const mockFetch = async (url) => {
-    const s = String(url);
-    if (s.includes("coinbase.com")) {
+    const host = new URL(String(url)).hostname;
+    if (host === "api.exchange.coinbase.com") {
       return Response.json({ price: "3500.00", volume: "10000", time: new Date(nowMs - 5000).toISOString() });
     }
-    if (s.includes("kraken.com")) {
+    if (host === "api.kraken.com") {
       return Response.json({ error: [], result: { XETHZUSD: { c: ["3505.00", "1"], o: "3400.00", v: ["500", "8000"] } } });
     }
-    if (s.includes("coingecko.com")) {
+    if (host === "api.coingecko.com") {
       return Response.json({ ethereum: { usd: 3502.5, usd_24h_change: 3.1, usd_24h_vol: 15000000000, last_updated_at: Math.floor((nowMs - 10000) / 1000) } });
     }
     return new Response("not found", { status: 404 });
@@ -105,11 +105,11 @@ await test("MarketData: aggregates multi-provider median with source attribution
 await test("MarketData: trips discrepancy circuit breaker when providers diverge > 2.5%", async () => {
   const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
   const mockFetch = async (url) => {
-    const s = String(url);
-    if (s.includes("coinbase.com")) {
+    const host = new URL(String(url)).hostname;
+    if (host === "api.exchange.coinbase.com") {
       return Response.json({ price: "3500.00", volume: "100", time: new Date(nowMs).toISOString() });
     }
-    if (s.includes("kraken.com")) {
+    if (host === "api.kraken.com") {
       return Response.json({ error: [], result: { XETHZUSD: { c: ["3900.00", "1"], o: "3500.00", v: ["1", "10"] } } });
     }
     return new Response("err", { status: 503 });
@@ -133,7 +133,7 @@ await test("MarketData: rejects stale quotes exceeding freshness window", async 
   const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
   const staleIso = new Date(nowMs - 600_000).toISOString();
   const mockFetch = async (url) => {
-    if (String(url).includes("coinbase.com")) {
+    if (new URL(String(url)).hostname === "api.exchange.coinbase.com") {
       return Response.json({ price: "3500.00", volume: "100", time: staleIso });
     }
     return new Response("err", { status: 503 });
@@ -149,12 +149,12 @@ await test("MarketData: rejects stale quotes exceeding freshness window", async 
 await test("EdgeDNS: resolves DoH records with DNSSEC AD flag and automatic Google DoH failover", async () => {
   let cfCalls = 0;
   const mockFetch = async (url) => {
-    const s = String(url);
-    if (s.includes("cloudflare-dns.com")) {
+    const host = new URL(String(url)).hostname;
+    if (host === "cloudflare-dns.com") {
       cfCalls++;
       return new Response("upstream timeout", { status: 504 });
     }
-    if (s.includes("dns.google")) {
+    if (host === "dns.google") {
       return Response.json({
         Status: 0,
         AD: true,
