@@ -48,7 +48,7 @@ export async function sendTransactionalEmail(
 ): Promise<{ ok: true; messageId: string | null } | { ok: false; error: string }> {
   const recipients = (Array.isArray(input.to) ? input.to : [input.to])
     .map((addr) => addr.trim())
-    .filter((addr) => EMAIL_RE.test(addr));
+    .filter((addr) => isValidEmailAddress(addr));
 
   if (recipients.length === 0) {
     return { ok: false, error: "invalid_recipient" };
@@ -68,7 +68,7 @@ export async function sendTransactionalEmail(
 
   const fromEmail = resolveEmailFrom(env);
   const replyTo =
-    input.replyTo && EMAIL_RE.test(input.replyTo.trim()) ? input.replyTo.trim() : fromEmail;
+    input.replyTo && isValidEmailAddress(input.replyTo.trim()) ? input.replyTo.trim() : fromEmail;
 
   try {
     const result = await binding.send({
