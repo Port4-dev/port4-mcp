@@ -4,6 +4,7 @@ import { deleteCookie, getCookie, setCookie } from "hono/cookie";
 import { sign, verify } from "hono/jwt";
 import type { ApiKeyScope, AppEnv, AuthUser } from "../types";
 import { randomHex, sha256Hex, timingSafeEqualString } from "../lib/crypto";
+import { sendWelcomeEmail } from "../lib/email";
 
 const SESSION_COOKIE = "port4_session";
 const OAUTH_STATE_COOKIE = "port4_oauth_state";
@@ -11,8 +12,8 @@ const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 
 function getJwtSecret(c: Context<AppEnv>): string {
   const secret = c.env.JWT_SECRET;
-  if (!secret || secret.length < 16) {
-    throw new Error("JWT_SECRET binding is required and must be at least 16 characters.");
+  if (!secret || secret.length < 32) {
+    throw new Error("JWT_SECRET binding is required and must be at least 32 characters.");
   }
   return secret;
 }
@@ -392,6 +393,33 @@ authRoutes.get("/github/callback", async (c) => {
     email?: string | null;
   };
 
+  let resolvedEmail = gh.email?.trim() || null;
+  if (!resolvedEmail) {
+    try {
+      const emailsRes = await fetch("https://api.github.com/user/emails", {
+        headers: {
+          Authorization: `Bearer ${tokenJson.access_token}`,
+          "User-Agent": "Port4-Gateway/1.0",
+          Accept: "application/vnd.github+json"
+        }
+      });
+      if (emailsRes.ok) {
+        const ghEmails = (await emailsRes.json()) as Array<{
+          email?: string;
+          primary?: boolean;
+          verified?: boolean;
+        }>;
+        if (Array.isArray(ghEmails)) {
+          const primaryVerified = ghEmails.find((e) => e.primary && e.verified && e.email);
+          const anyVerified = ghEmails.find((e) => e.verified && e.email);
+          resolvedEmail = (primaryVerified?.email || anyVerified?.email || "").trim() || null;
+        }
+      }
+    } catch {
+      // Best-effort email lookup; proceed without blocking login
+    }
+  }
+
   const githubId = String(gh.id);
   const adminGithubId = c.env.ADMIN_GITHUB_ID?.trim();
   const adminLogin = (c.env.ADMIN_GITHUB_LOGIN || "JORO-NIMO").toLowerCase();
@@ -413,14 +441,14 @@ authRoutes.get("/github/callback", async (c) => {
     await c.env.DB.prepare(
       "UPDATE users SET login = ?, avatar_url = ?, email = ?, is_admin = ? WHERE id = ?"
     )
-      .bind(gh.login, gh.avatar_url ?? null, gh.email ?? null, resolvedAdmin, existing.id)
+      .bind(gh.login, gh.avatar_url ?? null, resolvedEmail ?? existing.email ?? null, resolvedAdmin, existing.id)
       .run();
     user = {
       id: existing.id,
       github_id: githubId,
       login: gh.login,
       avatar_url: gh.avatar_url ?? null,
-      email: gh.email ?? null,
+      email: resolvedEmail ?? existing.email ?? null,
       is_admin: resolvedAdmin,
       plan: existing.plan === "pro" ? "pro" : "free"
     };
@@ -429,17 +457,26 @@ authRoutes.get("/github/callback", async (c) => {
     await c.env.DB.prepare(
       "INSERT INTO users (id, github_id, login, avatar_url, email, is_admin, plan) VALUES (?, ?, ?, ?, ?, ?, 'free')"
     )
-      .bind(newId, githubId, gh.login, gh.avatar_url ?? null, gh.email ?? null, autoPromoteAdmin)
+      .bind(newId, githubId, gh.login, gh.avatar_url ?? null, resolvedEmail, autoPromoteAdmin)
       .run();
     user = {
       id: newId,
       github_id: githubId,
       login: gh.login,
       avatar_url: gh.avatar_url ?? null,
-      email: gh.email ?? null,
+      email: resolvedEmail,
       is_admin: autoPromoteAdmin,
       plan: "free"
     };
+    if (resolvedEmail) {
+      c.executionCtx.waitUntil(
+        sendWelcomeEmail(c.env, {
+          to: resolvedEmail,
+          login: gh.login,
+          appUrl: c.env.APP_URL
+        })
+      );
+    }
   }
 
   await issueSessionCookie(c, user);
@@ -457,7 +494,7 @@ authRoutes.post("/demo", async (c) => {
     github_id: "0",
     login: "port4-demo",
     avatar_url: "https://avatars.githubusercontent.com/u/9919?v=4",
-    email: "info@port4.dev",
+    email: "joronimo@port4.dev",
     is_admin: 0,
     plan: "free"
   };

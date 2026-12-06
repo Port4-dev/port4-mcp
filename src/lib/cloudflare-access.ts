@@ -1,14 +1,23 @@
 /**
- * Cloudflare One Access JWT verification (RS256 via JWKS + Audience/Issuer/Expiry checks).
+ * Cloudflare One Access JWT verification (ML-DSA-44/65/87 post-quantum + RS256 legacy via JWKS
+ * + Audience/Issuer/Expiry checks).
  * Enables production-grade `x402+oauth_v2` Zero Trust MCP tenants using Cloudflare Access
  * Service Tokens (`CF-Access-Client-Id` / `CF-Access-Client-Secret` -> `Cf-Access-Jwt-Assertion`)
  * or Access OIDC JWTs (`Authorization: Bearer <jwt>`).
  */
 
+const ML_DSA_ALGS = new Set(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const);
+type MlDsaAlg = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
+
+function isMlDsaAlg(alg: string | undefined): alg is MlDsaAlg {
+  return typeof alg === "string" && (ML_DSA_ALGS as Set<string>).has(alg);
+}
+
 interface JwkKey extends JsonWebKey {
   kid?: string;
   alg?: string;
   use?: string;
+  pub?: string;
 }
 
 interface JwksResponse {
@@ -111,6 +120,11 @@ export async function verifyCloudflareAccessJwt(params: {
   token: string;
   teamDomain: string;
   expectedAud: string;
+  /**
+   * Allow legacy RS256 (RSA) JWKS verification while Cloudflare Access transitions to ML-DSA.
+   * Set to `false` to enforce post-quantum ML-DSA-only verification.
+   */
+  allowLegacyRsa?: boolean;
 }): Promise<{ ok: true; subject: string } | { ok: false; status: 401 | 403 | 503; error: string }> {
   const normalizedDomain = normalizeAccessTeamDomain(params.teamDomain);
   if (!normalizedDomain) {
@@ -131,7 +145,10 @@ export async function verifyCloudflareAccessJwt(params: {
     return { ok: false, status: 401, error: "Unable to decode Cloudflare Access JWT." };
   }
 
-  if (header.alg !== "RS256" || !header.kid) {
+  const allowLegacyRsa = params.allowLegacyRsa !== false;
+  const isPq = isMlDsaAlg(header.alg);
+  const isLegacyRsa = header.alg === "RS256" && allowLegacyRsa;
+  if ((!isPq && !isLegacyRsa) || !header.kid) {
     return { ok: false, status: 401, error: "Unsupported JWT algorithm or missing kid." };
   }
 
@@ -165,11 +182,19 @@ export async function verifyCloudflareAccessJwt(params: {
     return { ok: false, status: 503, error: "Failed to load Cloudflare Access JWKS." };
   }
 
-  let jwk = keys.find((k) => k.kid === header.kid && (!k.kty || k.kty === "RSA"));
+  const matchesJwk = (k: JwkKey): boolean => {
+    if (k.kid !== header.kid) return false;
+    if (isPq) {
+      return k.kty === "AKP" && (!k.alg || k.alg === header.alg);
+    }
+    return !k.kty || k.kty === "RSA";
+  };
+
+  let jwk = keys.find(matchesJwk);
   if (!jwk && fromCache) {
     try {
       const refreshed = await fetchJwks(normalizedDomain, true);
-      jwk = refreshed.keys.find((k) => k.kid === header.kid && (!k.kty || k.kty === "RSA"));
+      jwk = refreshed.keys.find(matchesJwk);
     } catch {
       return { ok: false, status: 503, error: "Failed to refresh Cloudflare Access JWKS." };
     }
@@ -179,21 +204,29 @@ export async function verifyCloudflareAccessJwt(params: {
   }
 
   try {
-    const cryptoKey = await crypto.subtle.importKey(
-      "jwk",
-      jwk,
-      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
-      false,
-      ["verify"]
-    );
     const signingInput = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
     const signature = base64UrlToUint8Array(parts[2]);
-    const valid = await crypto.subtle.verify(
-      "RSASSA-PKCS1-v1_5",
-      cryptoKey,
-      signature,
-      signingInput
-    );
+    let valid: boolean;
+    if (isPq) {
+      const importAlg = { name: header.alg } as Parameters<SubtleCrypto["importKey"]>[2];
+      const verifyAlg = { name: header.alg } as Parameters<SubtleCrypto["verify"]>[0];
+      const cryptoKey = await crypto.subtle.importKey("jwk", jwk, importAlg, false, ["verify"]);
+      valid = await crypto.subtle.verify(verifyAlg, cryptoKey, signature, signingInput);
+    } else {
+      const cryptoKey = await crypto.subtle.importKey(
+        "jwk",
+        jwk,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"]
+      );
+      valid = await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        cryptoKey,
+        signature,
+        signingInput
+      );
+    }
     if (!valid) {
       return { ok: false, status: 401, error: "Invalid Cloudflare Access JWT signature." };
     }

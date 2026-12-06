@@ -1,0 +1,49 @@
+{
+  "schema": "port4.performance-benchmark-evidence.v1",
+  "generatedAt": "2026-12-06T22:03:14.589Z",
+  "environment": "local_node24_single_thread_baseline",
+  "runtime": {
+    "nodeVersion": "v24.21.0",
+    "platform": "win32",
+    "arch": "x64"
+  },
+  "note": "Measured locally on single-threaded Node 24 Web Crypto; edge Cloudflare Worker latencies vary by POP and D1 regional placement.",
+  "benchmarks": [
+    {
+      "name": "ML-DSA-65 sign+verify",
+      "iterations": 40,
+      "totalMs": 146.08,
+      "opsPerSec": 273.8,
+      "p50Ms": 3.802,
+      "p95Ms": 6.71,
+      "p99Ms": 10.824
+    },
+    {
+      "name": "Hybrid X25519+ML-KEM-768 seal+open",
+      "iterations": 40,
+      "totalMs": 132.6,
+      "opsPerSec": 301.6,
+      "p50Ms": 2.731,
+      "p95Ms": 6.513,
+      "p99Ms": 21.496
+    },
+    {
+      "name": "KMS v3 HKDF+AES-256-GCM encrypt+decrypt",
+      "iterations": 300,
+      "totalMs": 562.98,
+      "opsPerSec": 532.9,
+      "p50Ms": 1.543,
+      "p95Ms": 3.941,
+      "p99Ms": 11.153
+    },
+    {
+      "name": "Zero-Trust Policy + Risk Evaluation",
+      "iterations": 2000,
+      "totalMs": 33.31,
+      "opsPerSec": 60051,
+      "p50Ms": 0.006,
+      "p95Ms": 0.02,
+      "p99Ms": 0.137
+    }
+  ]
+}

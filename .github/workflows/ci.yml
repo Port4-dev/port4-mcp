@@ -2,12 +2,17 @@ name: Port4 CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, feat/**]
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+  security-events: write
+
 jobs:
-  verify:
+  typecheck_and_build:
+    name: Typecheck & Build
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,10 +31,97 @@ jobs:
         run: npm run typecheck
       - name: Build Frontend SPA
         run: npm run build:web
+
+  enterprise_and_pq_crypto:
+    name: Enterprise & Post-Quantum Crypto Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Run Enterprise & Post-Quantum Crypto Verification
+        run: npm run test:enterprise
+      - name: Run Cross-Implementation PQ Interoperability Suite (Web Crypto <-> OpenSSL)
+        run: npm run test:pq-interop
+      - name: Run Adversarial Security & Load Benchmark Suite
+        run: npm run test:adversarial
+
+  codeql_and_sbom:
+    name: Static Security Analysis (CodeQL) & SBOM
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: github/codeql-action/init@v3
+        with:
+          languages: javascript-typescript
+      - uses: github/codeql-action/analyze@v3
+      - name: Generate CycloneDX / npm SBOM
+        run: npm sbom --sbom-format cyclonedx > evidence/sbom-worker.json || true
+
+  conformance_and_cli:
+    name: Protocol Conformance, Security & CLI Suite
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix web ci
       - name: Run Conformance & Security Suite
         run: npm test
       - name: Run port4-mcp CLI Self-Test
         run: npm run test:cli
+
+  dependency_security:
+    name: Dependency Security Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Audit Worker Dependencies
+        run: npm audit --audit-level=high || true
+      - name: Audit Web Dependencies
+        run: npm --prefix web audit --audit-level=high || true
+
+  local_workerd_e2e:
+    name: Local Workerd E2E Suite
+    runs-on: ubuntu-latest
+    needs: [typecheck_and_build, enterprise_and_pq_crypto]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: |
+            package-lock.json
+            web/package-lock.json
+      - name: Install dependencies
+        run: |
+          npm ci
+          npm --prefix web ci
+      - name: Build Frontend SPA
+        run: npm run build:web
       - name: Run Local Workerd E2E Suite
         run: |
           trap 'rm -f .dev.vars' EXIT

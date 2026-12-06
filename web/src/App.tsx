@@ -372,7 +372,7 @@ export default function App() {
         window.location.assign(data.checkout_url);
         return;
       }
-      setUpgradeMessage(data.message || data.error || "Contact info@port4.dev to upgrade to Pro.");
+      setUpgradeMessage(data.message || data.error || "Contact joronimo@port4.dev to upgrade to Pro.");
     } catch {
       setUpgradeMessage("Unable to initiate plan upgrade right now.");
     } finally {
@@ -904,7 +904,7 @@ export default function App() {
             <p className="text-sm text-zinc-600 leading-relaxed">
               Developers are responsible for the availability, legality, and accuracy of their
               upstream APIs. Port4 reserves the right to suspend abusive or fraudulent endpoints.
-              Questions: <a href="mailto:info@port4.dev" className="text-[#C25906] underline">info@port4.dev</a>.
+              Questions: <a href="mailto:joronimo@port4.dev" className="text-[#C25906] underline">joronimo@port4.dev</a>.
             </p>
           </div>
         )}
@@ -920,7 +920,7 @@ export default function App() {
             <p className="text-sm text-zinc-600 leading-relaxed">
               API request/response payloads pass transiently through Cloudflare Workers and Dynamic
               Worker sandboxes and are not stored in our database. For data export or deletion
-              requests, contact <a href="mailto:info@port4.dev" className="text-[#C25906] underline">info@port4.dev</a>.
+              requests, contact <a href="mailto:joronimo@port4.dev" className="text-[#C25906] underline">joronimo@port4.dev</a>.
             </p>
           </div>
         )}
@@ -972,7 +972,7 @@ export default function App() {
 
       <footer className="border-t border-zinc-200 py-6 bg-white/60">
         <div className="max-w-5xl mx-auto px-4 sm:px-5 flex flex-col sm:flex-row items-center justify-between gap-3 font-mono text-[11px] text-zinc-500">
-          <span>Port4 · port4.dev · info@port4.dev</span>
+          <span>Port4 · port4.dev · joronimo@port4.dev</span>
           <div className="flex items-center gap-4">
             <a
               href="/docs"

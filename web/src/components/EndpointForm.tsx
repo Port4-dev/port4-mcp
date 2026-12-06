@@ -1509,7 +1509,7 @@ export function EndpointForm({
                               }
                               className="accent-[#F6821F]"
                             />
-                            <span>Require Visa TAP Verified Agent (RFC 9421 Ed25519)</span>
+                            <span>Require Visa TAP Verified Agent (RFC 9421 ML-DSA / Ed25519)</span>
                           </label>
                           {tenantEdit.require_visa_tap && (
                             <label className="inline-flex items-center gap-1.5 font-mono text-[11px] text-zinc-600 cursor-pointer">

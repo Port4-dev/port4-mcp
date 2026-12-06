@@ -17,6 +17,9 @@ interface SandboxProps {
 interface SandboxRunResponse {
   ok: boolean;
   simulated?: boolean;
+  realSettlement?: boolean;
+  paymentMode?: string;
+  disclaimer?: string;
   tool: string;
   network: string;
   amountUsd: string;
@@ -93,6 +96,9 @@ export function Sandbox({ onSettled }: SandboxProps) {
           <span className="font-mono text-xs font-medium uppercase tracking-wider text-zinc-900">
             Interactive Sandbox
           </span>
+          <span className="font-mono text-[10px] font-medium uppercase tracking-wider text-amber-800 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded">
+            Simulated Payment Demo · Live Edge Tools
+          </span>
           <span className="font-mono text-[11px] text-zinc-500 bg-zinc-100 border border-zinc-200 px-2 py-0.5 rounded truncate max-w-full">
             port4.dev/mcp/demo
           </span>
@@ -129,8 +135,8 @@ export function Sandbox({ onSettled }: SandboxProps) {
       <div className="grid grid-cols-1 xs:grid-cols-2 sm:grid-cols-2 md:grid-cols-4 gap-2.5 my-4">
         <Stage icon={<Terminal className="w-3.5 h-3.5" />} label="1. POST /mcp" sub={tool} done={running || active} tone="orange" />
         <Stage icon={<ShieldAlert className="w-3.5 h-3.5" />} label="2. 402 Required" sub={data ? data.amountUsd + " USDC" : "PAYMENT-REQUIRED"} done={active} tone="amber" />
-        <Stage icon={<KeyRound className="w-3.5 h-3.5" />} label="3. Sign USDC" sub={stage3Sub} done={active} tone="orange" />
-        <Stage icon={<CheckCircle2 className="w-3.5 h-3.5" />} label="4. 200 OK" sub={data ? `${data.latencyMs}ms settled` : "PAYMENT-RESPONSE"} done={active} tone="green" />
+        <Stage icon={<KeyRound className="w-3.5 h-3.5" />} label="3. Demo Proof" sub={data?.simulated ? "Simulated HMAC" : stage3Sub} done={active} tone="orange" />
+        <Stage icon={<CheckCircle2 className="w-3.5 h-3.5" />} label="4. 200 OK" sub={data ? `${data.latencyMs}ms · live tool` : "PAYMENT-RESPONSE"} done={active} tone="green" />
       </div>
 
       {error && (
@@ -175,8 +181,14 @@ export function Sandbox({ onSettled }: SandboxProps) {
               200 OK · Tool Result
             </span>
             {data && (
-              <span className="font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
-                SETTLED
+              <span
+                className={
+                  data.realSettlement
+                    ? "font-mono text-[10px] px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30"
+                    : "font-mono text-[10px] px-2 py-0.5 rounded bg-amber-500/20 text-amber-300 border border-amber-500/30"
+                }
+              >
+                {data.realSettlement ? "VERIFIED ON-CHAIN" : "SIMULATED DEMO"}
               </span>
             )}
           </div>

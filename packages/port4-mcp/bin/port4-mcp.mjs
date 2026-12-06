@@ -328,6 +328,7 @@ export function parseCliArgs(argv) {
     apiKey: process.env.PORT4_API_KEY || "",
     privateKey: process.env.PORT4_PRIVATE_KEY || "",
     solanaPrivateKey: process.env.PORT4_SOLANA_PRIVATE_KEY || "",
+    pqPrivateKey: process.env.PORT4_PQ_PRIVATE_KEY || "",
     mppCredential: process.env.PORT4_MPP_CREDENTIAL || "",
     tapPrivateKey: process.env.PORT4_TAP_PRIVATE_KEY || "",
     tapKeyId: process.env.PORT4_TAP_KEY_ID || "",
@@ -490,7 +491,13 @@ export function signTapHeaders({
   const expires = nowSec + (tag === "agent-payer-auth" ? 300 : 60);
   const components = ["@method", "@scheme", "@authority", "@path", "@query", "content-digest"];
   const compStr = components.map((c) => `"${c}"`).join(" ");
-  const sigParams = `(${compStr});created=${created};expires=${expires};keyid="${keyId}";alg="ed25519";nonce="${nonce}";tag="${tag}"`;
+  const keyObj = nodeCrypto.createPrivateKey(privateKeyPem.replace(/\\n/g, "\n"));
+  const keyType = keyObj.asymmetricKeyType;
+  const alg =
+    keyType === "ml-dsa-44" || keyType === "ml-dsa-65" || keyType === "ml-dsa-87"
+      ? keyType
+      : "ed25519";
+  const sigParams = `(${compStr});created=${created};expires=${expires};keyid="${keyId}";alg="${alg}";nonce="${nonce}";tag="${tag}"`;
 
   const derived = {
     "@method": method.toUpperCase(),
@@ -503,7 +510,6 @@ export function signTapHeaders({
   const baseLines = components.map((name) => `"${name}": ${derived[name] ?? headers[name] ?? ""}`);
   baseLines.push(`"@signature-params": ${sigParams}`);
   const base = Buffer.from(baseLines.join("\n"), "utf8");
-  const keyObj = nodeCrypto.createPrivateKey(privateKeyPem.replace(/\\n/g, "\n"));
   const sigB64 = nodeCrypto.sign(null, base, keyObj).toString("base64");
 
   return {
@@ -511,6 +517,77 @@ export function signTapHeaders({
     "Signature-Input": `sig2=${sigParams}`,
     Signature: `sig2=:${sigB64}:`
   };
+}
+
+export async function trySignWithPqPrivateKey(
+  pqPrivateKeyPem,
+  paymentRequired,
+  selectedReq
+) {
+  if (!pqPrivateKeyPem) {
+    return {
+      ok: false,
+      reason: "missing_pq_private_key",
+      hint: "Set PORT4_PQ_PRIVATE_KEY (ML-DSA-44/65/87 PKCS#8 PEM) for post-quantum x402 signing."
+    };
+  }
+  if (!selectedReq || typeof selectedReq !== "object") {
+    return {
+      ok: false,
+      reason: "invalid_payment_requirement",
+      hint: "Selected payment requirement is missing."
+    };
+  }
+  try {
+    const keyObj = nodeCrypto.createPrivateKey(String(pqPrivateKeyPem).replace(/\\n/g, "\n"));
+    const keyType = keyObj.asymmetricKeyType;
+    if (keyType !== "ml-dsa-44" && keyType !== "ml-dsa-65" && keyType !== "ml-dsa-87") {
+      return {
+        ok: false,
+        reason: "unsupported_pq_key_type",
+        hint: `Expected ML-DSA PKCS#8 private key (ml-dsa-44/65/87), got '${keyType ?? "unknown"}'.`
+      };
+    }
+    const pubJwk = nodeCrypto.createPublicKey(keyObj).export({ format: "jwk" });
+    const nowSec = Math.floor(Date.now() / 1000);
+    const authorization = {
+      network: selectedReq.network,
+      asset: selectedReq.asset,
+      payTo: selectedReq.payTo,
+      amount: String(selectedReq.amount),
+      validAfter: String(nowSec - 5),
+      validBefore: String(nowSec + Number(selectedReq.maxTimeoutSeconds ?? 60)),
+      nonce: `0x${nodeCrypto.randomBytes(32).toString("hex")}`
+    };
+    const canonical = JSON.stringify(authorization);
+    const sigBytes = nodeCrypto.sign(null, Buffer.from(canonical, "utf8"), keyObj);
+    const x402Version = Number(paymentRequired?.x402Version ?? 2);
+    const paymentPayload = {
+      x402Version,
+      scheme: selectedReq.scheme,
+      network: selectedReq.network,
+      accepted: selectedReq,
+      ...(paymentRequired?.resource ? { resource: paymentRequired.resource } : {}),
+      payload: {
+        alg: keyType.toUpperCase(),
+        publicKey: pubJwk,
+        authorization,
+        signature: sigBytes.toString("base64url")
+      }
+    };
+    return {
+      ok: true,
+      header: Buffer.from(JSON.stringify(paymentPayload), "utf8").toString("base64"),
+      requirement: selectedReq,
+      paymentPayload
+    };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: "pq_signing_failed",
+      hint: err instanceof Error ? err.message : "Failed to sign x402 payment with ML-DSA key."
+    };
+  }
 }
 
 export async function trySignWithSolanaPrivateKey(
@@ -797,7 +874,10 @@ export async function forwardToPort4Edge(
           : (evmReq ?? selectedReq);
     const isSolana = Boolean(activeReq?.network?.startsWith("solana:"));
     const canSign = Boolean(
-      activeReq && ((isSolana && opts.solanaPrivateKey) || (!isSolana && opts.privateKey))
+      activeReq &&
+        (opts.pqPrivateKey ||
+          (isSolana && opts.solanaPrivateKey) ||
+          (!isSolana && opts.privateKey))
     );
     const displayReq = activeReq ?? selectedReq ?? paymentRequired?.accepts?.[0] ?? null;
 
@@ -915,9 +995,11 @@ export async function forwardToPort4Edge(
 
     let committed = false;
     try {
-      const signed = isSolana
-        ? await trySignWithSolanaPrivateKey(opts.solanaPrivateKey, paymentRequired, activeReq)
-        : await signerImpl(opts.privateKey, paymentRequired, activeReq);
+      const signed = opts.pqPrivateKey
+        ? await trySignWithPqPrivateKey(opts.pqPrivateKey, paymentRequired, activeReq)
+        : isSolana
+          ? await trySignWithSolanaPrivateKey(opts.solanaPrivateKey, paymentRequired, activeReq)
+          : await signerImpl(opts.privateKey, paymentRequired, activeReq);
       if (!signed?.ok || !signed.header) {
         return {
           jsonrpc: "2.0",
@@ -1339,8 +1421,9 @@ Environment Variables:
   PORT4_MAX_SESSION_USD      Maximum cumulative USDC/OUSD spend per session (default: 2.00)
   PORT4_PRIVATE_KEY          Optional EVM private key for auto-signing (requires @x402/evm + viem)
   PORT4_SOLANA_PRIVATE_KEY   Optional Solana private key for auto-signing (requires @x402/svm)
+  PORT4_PQ_PRIVATE_KEY       Optional post-quantum ML-DSA (44/65/87) PKCS#8 PEM key for x402 signing
   PORT4_MPP_CREDENTIAL       Optional Tempo OUSD MPP Base64URL credential (Authorization: Payment)
-  PORT4_TAP_PRIVATE_KEY      Optional Ed25519 PEM private key for Visa TAP RFC 9421 signing
+  PORT4_TAP_PRIVATE_KEY      Optional ML-DSA (44/65/87) or Ed25519 PEM private key for Visa TAP RFC 9421 signing
   PORT4_TAP_KEY_ID           Optional Visa TAP keyid / JKT paired with PORT4_TAP_PRIVATE_KEY
   PORT4_API_KEY              Scoped developer API key (p4_live_...) for control-plane commands
   CF_ACCESS_CLIENT_ID        Optional Cloudflare Access Service Token Client ID
@@ -1592,6 +1675,39 @@ export async function runSelfTest() {
   assert.match(tapHeaders["Content-Digest"], /^sha-256=:/);
   assert.match(tapHeaders["Signature-Input"], /^sig2=\("@method" "@scheme" "@authority" "@path" "@query" "content-digest"\)/);
   assert.match(tapHeaders.Signature, /^sig2=:/);
+
+  // 6b. Post-quantum ML-DSA-65 TAP signing + ML-DSA-65 x402 payment signing
+  const { privateKey: pqTapPrivPem, publicKey: pqTapPubKey } = nodeCrypto.generateKeyPairSync("ml-dsa-65", {
+    privateKeyEncoding: { type: "pkcs8", format: "pem" },
+    publicKeyEncoding: { type: "spki", format: "pem" }
+  });
+  const pqTapHeaders = signTapHeaders({
+    method: "POST",
+    url: "https://port4.dev/mcp/demo",
+    rawBody: '{"jsonrpc":"2.0","id":1,"method":"tools/list"}',
+    privateKeyPem: pqTapPrivPem,
+    keyId: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+  });
+  assert.match(pqTapHeaders["Signature-Input"], /alg="ml-dsa-65"/);
+  assert.match(pqTapHeaders.Signature, /^sig2=:/);
+
+  const pqPayRes = await trySignWithPqPrivateKey(
+    pqTapPrivPem,
+    multiRailPayload,
+    multiRailPayload.accepts[0]
+  );
+  assert.equal(pqPayRes.ok, true);
+  assert.equal(pqPayRes.paymentPayload.payload.alg, "ML-DSA-65");
+  const pqPubObj = nodeCrypto.createPublicKey(pqTapPubKey);
+  assert.equal(
+    nodeCrypto.verify(
+      null,
+      Buffer.from(JSON.stringify(pqPayRes.paymentPayload.payload.authorization), "utf8"),
+      pqPubObj,
+      Buffer.from(pqPayRes.paymentPayload.payload.signature, "base64url")
+    ),
+    true
+  );
 
   const parsedCreate = parseCliArgs([
     "node",

@@ -2,6 +2,9 @@ import { Hono } from "hono";
 import type { AppEnv, TenantStatus, UserPlan, X402SettlementReceipt } from "../types";
 import { requireAdmin } from "./auth";
 import { invalidateTenantKv, syncTenantToKv, syncUserTenantsToKv } from "../lib/kv-sync";
+import { resolveEmailFrom, sendTransactionalEmail } from "../lib/email";
+import { buildHealthReport } from "../lib/health";
+import { formatAtomicUsdc } from "../lib/crypto";
 import { getSupportedNetwork } from "../lib/networks";
 
 export const adminRoutes = new Hono<AppEnv>();
@@ -48,9 +51,11 @@ adminRoutes.get("/stats", async (c) => {
     }>()
   ]);
 
-  const grossAtomic = Number(txRow?.gross_atomic_volume ?? 0);
-  const netAtomic = Number(txRow?.net_platform_atomic ?? 0);
-  const verifiedAtomic = Number(txRow?.verified_atomic_volume ?? 0);
+  const grossAtomic = BigInt(txRow?.gross_atomic_volume ?? 0);
+  const netAtomic = BigInt(txRow?.net_platform_atomic ?? 0);
+  const verifiedAtomic = BigInt(txRow?.verified_atomic_volume ?? 0);
+
+  const health = await buildHealthReport(c.env);
 
   return c.json({
     total_users: usersRow?.total_users ?? 0,
@@ -61,20 +66,13 @@ adminRoutes.get("/stats", async (c) => {
     total_transactions: txRow?.total_transactions ?? 0,
     verified_settled_transactions: txRow?.verified_settled_transactions ?? 0,
     simulated_sandbox_transactions: txRow?.simulated_sandbox_transactions ?? 0,
-    gross_usdc_volume: (grossAtomic / 1_000_000).toFixed(4),
-    verified_usdc_volume: (verifiedAtomic / 1_000_000).toFixed(4),
-    net_platform_revenue: (netAtomic / 1_000_000).toFixed(4),
+    gross_usdc_volume: formatAtomicUsdc(grossAtomic, 4),
+    verified_usdc_volume: formatAtomicUsdc(verifiedAtomic, 4),
+    net_platform_revenue: formatAtomicUsdc(netAtomic, 4),
     platform_fee_calls: txRow?.platform_fee_calls ?? 0,
-    capabilities: {
-      codemodeLoader: Boolean(c.env.LOADER),
-      visaTap: true,
-      tempoMpp: Boolean(
-        c.env.TEMPO_RPC_URL || c.env.TEMPO_MAINNET_RPC_URL || c.env.TEMPO_TESTNET_RPC_URL
-      ),
-      r2Archive: Boolean(c.env.LEDGER_ARCHIVE),
-      analyticsEngine: Boolean(c.env.GATEWAY_ANALYTICS),
-      mainnetFacilitatorConfigured: Boolean(c.env.X402_MAINNET_FACILITATOR_URL)
-    }
+    capabilities: health.capabilities,
+    postQuantumPolicy: health.postQuantumPolicy,
+    postQuantumRuntime: health.postQuantumRuntime
   });
 });
 
@@ -462,4 +460,85 @@ adminRoutes.post("/payments/:fingerprint/reconcile", async (c) => {
     .run();
 
   return c.json({ ok: true, fingerprint, ...reconcileJson });
+});
+
+/**
+ * List received emails for joronimo@port4.dev (including all mail routed from info@port4.dev).
+ */
+adminRoutes.get("/emails", async (c) => {
+  const limitRaw = Number(c.req.query("limit") || 50);
+  const limit = Number.isFinite(limitRaw) ? Math.min(Math.max(1, Math.trunc(limitRaw)), 200) : 50;
+  const mailbox = (c.req.query("mailbox") || resolveEmailFrom(c.env)).trim().toLowerCase();
+  const rows = await c.env.DB.prepare(
+    `SELECT id, mailbox, sender, recipient, subject, text_body, html_body, message_id, in_reply_to, raw_size, received_at
+     FROM inbound_emails
+     WHERE mailbox = ?
+     ORDER BY received_at DESC
+     LIMIT ?`
+  )
+    .bind(mailbox, limit)
+    .all();
+
+  return c.json({
+    mailbox,
+    emails: rows.results ?? []
+  });
+});
+
+/**
+ * Send or reply to an email from joronimo@port4.dev via Cloudflare Email Service.
+ */
+adminRoutes.post("/emails/send", async (c) => {
+  const body = (await c.req.json().catch(() => null)) as {
+    to?: string | string[];
+    subject?: string;
+    text?: string;
+    html?: string;
+    in_reply_to?: string;
+  } | null;
+
+  if (!body || !body.to || !body.subject?.trim() || (!body.text?.trim() && !body.html?.trim())) {
+    return c.json(
+      { error: "invalid_email_payload", message: "Fields 'to', 'subject', and 'text' or 'html' are required." },
+      400
+    );
+  }
+
+  const text = body.text?.trim() || body.html?.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim() || "";
+  const html =
+    body.html?.trim() ||
+    `<p>${text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/\n/g, "<br/>")}</p>`;
+  const headers: Record<string, string> | undefined = body.in_reply_to?.trim()
+    ? {
+        "In-Reply-To": body.in_reply_to.trim(),
+        References: body.in_reply_to.trim()
+      }
+    : undefined;
+
+  const result = await sendTransactionalEmail(c.env, {
+    to: body.to,
+    subject: body.subject.trim(),
+    text,
+    html,
+    headers
+  });
+
+  if (!result.ok) {
+    return c.json({ error: "email_send_failed", detail: result.error }, 502);
+  }
+
+  const auditId = `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+  await c.env.DB.prepare(
+    `INSERT INTO audit_logs (id, actor_user_id, action, target_type, target_id, metadata_json)
+     VALUES (?, ?, 'admin.email_sent', 'email', ?, ?)`
+  )
+    .bind(
+      auditId,
+      c.get("user")?.id ?? null,
+      result.messageId ?? auditId,
+      JSON.stringify({ to: body.to, subject: body.subject.trim(), from: resolveEmailFrom(c.env) })
+    )
+    .run();
+
+  return c.json({ ok: true, from: resolveEmailFrom(c.env), messageId: result.messageId });
 });

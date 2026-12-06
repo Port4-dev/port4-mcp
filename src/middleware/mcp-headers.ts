@@ -143,6 +143,7 @@ export const mcpHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, next) =
     const verifier = createTapVerifier({
       registryOrigin: c.env.VISA_TAP_REGISTRY_URL || "https://auth.visacli.sh",
       acceptSimulated: Boolean(tenant?.allow_tap_simulated === 1),
+      allowLegacyEd25519: c.env.POST_QUANTUM_ONLY !== "true",
       reserveNonce: async (nonceKey, expiresEpochSec) => {
         const doKey = await sha256Hex(`tap-nonce:${nonceKey}`);
         const stub = c.env.EDGE_RATE_LIMITER.get(c.env.EDGE_RATE_LIMITER.idFromName(doKey));

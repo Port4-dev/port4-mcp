@@ -524,6 +524,7 @@ function createHarness(envOverrides = {}) {
   const r2Objects = new Map();
 
   let envRef = null;
+  const sentEmails = [];
   const rateLimiter = new MockDurableObjectNamespace(EdgeRateLimiter, () => envRef);
   const replayGuard = new MockDurableObjectNamespace(PaymentReplayGuard, () => envRef);
 
@@ -535,6 +536,8 @@ function createHarness(envOverrides = {}) {
     X402_NETWORK: "eip155:84532",
     X402_USDC_ASSET: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
     SANDBOX_PAYOUT_WALLET: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
+    EMAIL_FROM: "joronimo@port4.dev",
+    EMAIL_SUPPORT_ADDRESS: "joronimo@port4.dev",
     JWT_SECRET: "test_jwt_master_secret_0123456789abcdef",
     PORT4_TREASURY_WALLET: "0x9999999999999999999999999999999999999999",
     PORT4_TREASURY_SOLANA_WALLET: "7xKXtg2CW87d97TXJSDpbD5jBkheTqA83TZRuJosgAsU",
@@ -544,6 +547,12 @@ function createHarness(envOverrides = {}) {
     LOADER: loader,
     EDGE_RATE_LIMITER: rateLimiter,
     PAYMENT_REPLAY_GUARD: replayGuard,
+    EMAIL: {
+      async send(msg) {
+        sentEmails.push(msg);
+        return { messageId: `<msg_${sentEmails.length}@port4.dev>` };
+      }
+    },
     ASSETS: {
       fetch: async () =>
         new Response("<!doctype html><html><body>Port4 SPA</body></html>", {
@@ -629,6 +638,7 @@ function createHarness(envOverrides = {}) {
     replayGuard,
     analyticsPoints,
     r2Objects,
+    sentEmails,
     execCtx,
     flush,
     callApp,
@@ -762,6 +772,56 @@ function makeRsaJwksFixture(kid = `kid_${crypto.randomUUID().slice(0, 8)}`) {
     const h = Buffer.from(JSON.stringify(header)).toString("base64url");
     const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
     const sig = crypto.createSign("RSA-SHA256").update(`${h}.${p}`).sign(privateKey).toString("base64url");
+    return `${h}.${p}.${sig}`;
+  }
+
+  return { kid, jwk, signJwt };
+}
+
+function makeMlDsaAgent(agentId = `agt_pq_${crypto.randomUUID().slice(0, 8)}`, opts = {}) {
+  const algLower = opts.alg ?? "ml-dsa-65";
+  const algUpper = algLower.toUpperCase();
+  const { publicKey, privateKey } = crypto.generateKeyPairSync(algLower);
+  const jwk = publicKey.export({ format: "jwk" });
+  const jkt = crypto
+    .createHash("sha256")
+    .update(JSON.stringify({ alg: algUpper, kty: "AKP", pub: jwk.pub }))
+    .digest("base64url");
+  const spkiPem = publicKey.export({ format: "pem", type: "spki" });
+  const publicKeyB64Pem = Buffer.from(spkiPem, "utf8").toString("base64");
+  const keyId = opts.useUuidKeyId ? crypto.randomUUID() : jkt;
+  const listing = {
+    id: agentId,
+    name: opts.name ?? "Test PQ Visa TAP Agent",
+    isActive: opts.isActive ?? true,
+    simulated: opts.simulated ?? false,
+    keys: [
+      {
+        id: keyId,
+        agentId,
+        jkt,
+        publicKey: publicKeyB64Pem,
+        status: opts.keyStatus ?? "active",
+        algorithm: opts.listingAlg ?? algLower,
+        expirationDate: opts.expirationDate ?? null
+      }
+    ]
+  };
+  return { publicKey, privateKey, jwk, jkt, keyId, agentId, alg: algLower, listing };
+}
+
+function makeMlDsaJwksFixture(kid = `kid_pq_${crypto.randomUUID().slice(0, 8)}`, alg = "ML-DSA-65") {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync(alg.toLowerCase());
+  const jwk = publicKey.export({ format: "jwk" });
+  jwk.kid = kid;
+  jwk.alg = alg;
+  jwk.use = "sig";
+
+  function signJwt(payload, headerOverrides = {}) {
+    const header = { alg, typ: "JWT", kid, ...headerOverrides };
+    const h = Buffer.from(JSON.stringify(header)).toString("base64url");
+    const p = Buffer.from(JSON.stringify(payload)).toString("base64url");
+    const sig = crypto.sign(null, Buffer.from(`${h}.${p}`, "utf8"), privateKey).toString("base64url");
     return `${h}.${p}.${sig}`;
   }
 
@@ -1012,7 +1072,7 @@ registerTest("T1-F1-06", "F1", 1, async () => {
 
 // --- F2: D1 Schema & Migrations ---
 registerTest("T1-F2-01", "F2", 1, async () => {
-  assert.equal(MIGRATION_SQL_LIST.length, 10);
+  assert.equal(MIGRATION_SQL_LIST.length, 12);
   const db = new MockD1Database(true);
   try {
     const fk = await db.prepare("PRAGMA foreign_key_check").all();
@@ -1326,9 +1386,12 @@ registerTest("T1-F4-01", "F4", 1, async () => {
       assert.equal(body.ok, true);
       assert.equal(body.mcpSpec, "2026-07-28");
       assert.equal(body.x402Version, 2);
-      assert.equal(typeof body.capabilities?.codemodeLoader, "boolean");
-      assert.equal(body.capabilities?.visaTap, true);
-      assert.equal(body.capabilities?.tempoMpp, true);
+      const validStates = new Set(["operational", "configured", "implemented", "degraded", "unavailable"]);
+      assert.ok(validStates.has(body.capabilities?.codemodeLoader?.status));
+      assert.ok(validStates.has(body.capabilities?.visaTap?.status));
+      assert.ok(validStates.has(body.capabilities?.tempoMpp?.status));
+      assert.ok(validStates.has(body.capabilities?.postQuantumCrypto?.status));
+      assert.ok(validStates.has(body.capabilities?.kmsEncryption?.status));
     }
   } finally {
     h.close();
@@ -2458,16 +2521,306 @@ registerTest(
 registerTest("T1-F11-01", "F11", 1, async () => {
   const master = "master_secret_for_aes_gcm_testing";
   const enc = await cryptoMod.encryptSecretAtRest("sk_live_vendor_123", master);
-  assert.ok(enc.startsWith("enc:v1:"));
+  assert.ok(enc.startsWith("enc:v2:"));
   assert.equal(await cryptoMod.decryptSecretAtRest(enc, master), "sk_live_vendor_123");
 
+  // Tampering ciphertext in enc:v2:<salt>:<iv>:<cipher> fails GCM authentication
   const parts = enc.split(":");
-  const flippedChar = parts[3][0] === "a" ? "b" : "a";
-  const tampered = `${parts[0]}:${parts[1]}:${parts[2]}:${flippedChar}${parts[3].slice(1)}`;
+  const flippedChar = parts[4][0] === "a" ? "b" : "a";
+  const tampered = `${parts[0]}:${parts[1]}:${parts[2]}:${parts[3]}:${flippedChar}${parts[4].slice(1)}`;
   await assert.rejects(() => cryptoMod.decryptSecretAtRest(tampered, master));
+
+  // Backward-compatible decryption of legacy enc:v1:<iv>:<cipher>
+  const legacyKeyBytes = crypto.createHash("sha256").update(`port4:aes-gcm:v1:${master}`).digest();
+  const legacyIv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", legacyKeyBytes, legacyIv);
+  const legacyCt = Buffer.concat([cipher.update("legacy_secret_v1", "utf8"), cipher.final(), cipher.getAuthTag()]);
+  const legacyEnc = `enc:v1:${legacyIv.toString("hex")}:${legacyCt.toString("hex")}`;
+  assert.equal(await cryptoMod.decryptSecretAtRest(legacyEnc, master), "legacy_secret_v1");
 
   assert.equal(await cryptoMod.timingSafeEqualString("abc", "abc"), true);
   assert.equal(await cryptoMod.timingSafeEqualString("abc", "abd"), false);
+
+  // Enforce 256-bit (32-char) minimum secret floor for AES-256-GCM
+  await assert.rejects(() => cryptoMod.encryptSecretAtRest("sk_live_vendor_123", "short_16_char_key"));
+});
+
+registerTest("T1-PQ-01", "F7", 1, async () => {
+  const { jwk, signJwt } = makeMlDsaJwksFixture("kid_mldsa65", "ML-DSA-65");
+  const rsa = makeRsaJwksFixture("kid_rsa_legacy");
+  const team = `pq-${crypto.randomUUID().slice(0, 8)}.cloudflareaccess.com`;
+  const now = Math.floor(Date.now() / 1000);
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async () => Response.json({ keys: [jwk, rsa.jwk] });
+  try {
+    const pqToken = signJwt({ iss: `https://${team}`, aud: "aud_pq", exp: now + 120, email: "pq@port4.dev" });
+    const res = await cfAccessMod.verifyCloudflareAccessJwt({
+      token: pqToken,
+      teamDomain: team,
+      expectedAud: "aud_pq",
+      allowLegacyRsa: false
+    });
+    assert.equal(res.ok, true);
+    assert.equal(res.subject, "pq@port4.dev");
+
+    const rsaToken = rsa.signJwt({ iss: `https://${team}`, aud: "aud_pq", exp: now + 120, email: "rsa@port4.dev" });
+    const rejected = await cfAccessMod.verifyCloudflareAccessJwt({
+      token: rsaToken,
+      teamDomain: team,
+      expectedAud: "aud_pq",
+      allowLegacyRsa: false
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.status, 401);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+registerTest("T1-PQ-02", "F6", 1, async () => {
+  const pqAgent = makeMlDsaAgent("agt_mldsa_1");
+  const signed = signTapRequest({ agent: pqAgent, alg: "ml-dsa-65" });
+  const verify = visaTapMod.createTapVerifier({
+    registryOrigin: "https://auth.visacli.sh",
+    allowLegacyEd25519: false,
+    fetchImpl: async () => Response.json(pqAgent.listing),
+    reserveNonce: async () => true
+  });
+  const ok = await verify({
+    method: "POST",
+    publicOrigin: "https://port4.dev",
+    target: "/mcp/demo",
+    headers: signed.headers,
+    rawBody: signed.rawBody
+  });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.agentId, "agt_mldsa_1");
+
+  const edAgent = makeEd25519Agent("agt_legacy_ed");
+  const edSigned = signTapRequest({ agent: edAgent, alg: "ed25519" });
+  const rejected = await verify({
+    method: "POST",
+    publicOrigin: "https://port4.dev",
+    target: "/mcp/demo",
+    headers: edSigned.headers,
+    rawBody: edSigned.rawBody
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.reason, "algorithm_mismatch");
+});
+
+registerTest("T1-PQ-03", "F11", 1, async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ml-dsa-65");
+  const pkcs8Pem = privateKey.export({ format: "pem", type: "pkcs8" });
+  const jwt = await facilitatorMod.generateCdpJwt({
+    apiKeyId: "organizations/org_1/apiKeys/pq_key_1",
+    apiKeySecret: pkcs8Pem,
+    requestMethod: "POST",
+    requestUrl: "https://api.cdp.coinbase.com/platform/v2/x402/settle"
+  });
+  const parts = jwt.split(".");
+  assert.equal(parts.length, 3);
+  const header = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8"));
+  assert.equal(header.alg, "ML-DSA-65");
+  const verified = crypto.verify(
+    null,
+    Buffer.from(`${parts[0]}.${parts[1]}`, "utf8"),
+    publicKey,
+    Buffer.from(parts[2], "base64url")
+  );
+  assert.equal(verified, true);
+
+  // Enforce POST_QUANTUM_ONLY rejection of legacy Ed25519 CDP keys
+  const legacySeed = crypto.randomBytes(32).toString("base64");
+  await assert.rejects(() =>
+    facilitatorMod.generateCdpJwt({
+      apiKeyId: "organizations/org_1/apiKeys/ed_key",
+      apiKeySecret: legacySeed,
+      requestMethod: "POST",
+      requestUrl: "https://api.cdp.coinbase.com/platform/v2/x402/settle",
+      allowLegacyKeys: false
+    })
+  );
+});
+
+registerTest("T1-PQ-04", "F9", 1, async () => {
+  const { publicKey, privateKey } = crypto.generateKeyPairSync("ml-dsa-65");
+  const pubJwk = publicKey.export({ format: "jwk" });
+  const nowSec = Math.floor(Date.now() / 1000);
+  const requirement = {
+    scheme: "exact",
+    network: "eip155:84532",
+    amount: "1000",
+    asset: "0x036CbD53842c5426634e7929541eC2318f3dCF7e",
+    payTo: "0x742d35Cc6634C0532925a3b844Bc454e4438f44e",
+    maxTimeoutSeconds: 60,
+    extra: { name: "USD Coin", version: "2", tenant: "demo", tool: "ping", priceUsd: "0.001" }
+  };
+  const authorization = {
+    network: requirement.network,
+    asset: requirement.asset,
+    payTo: requirement.payTo,
+    amount: requirement.amount,
+    validAfter: String(nowSec - 5),
+    validBefore: String(nowSec + 60),
+    nonce: `0x${crypto.randomBytes(32).toString("hex")}`
+  };
+  const sig = crypto
+    .sign(null, Buffer.from(JSON.stringify(authorization), "utf8"), privateKey)
+    .toString("base64url");
+  const decoded = {
+    x402Version: 2,
+    scheme: "exact",
+    network: requirement.network,
+    payload: {
+      alg: "ML-DSA-65",
+      publicKey: pubJwk,
+      authorization,
+      signature: sig
+    }
+  };
+  const ok = await x402GateMod.verifyPqPaymentSignature(decoded, requirement);
+  assert.equal(ok.ok, true);
+  assert.equal(ok.alg, "ML-DSA-65");
+
+  const tampered = {
+    ...decoded,
+    payload: { ...decoded.payload, authorization: { ...authorization, amount: "1" } }
+  };
+  const bad = await x402GateMod.verifyPqPaymentSignature(tampered, requirement);
+  assert.equal(bad.ok, false);
+});
+
+registerTest("T1-EML-01", "F11", 1, async () => {
+  const h = createHarness({
+    GITHUB_CLIENT_ID: "gh_client_1",
+    GITHUB_CLIENT_SECRET: "gh_secret_1"
+  });
+  try {
+    await withMockFetch(
+      async (url) => {
+        if (url === "https://github.com/login/oauth/access_token") {
+          return Response.json({ access_token: "gho_test_token" });
+        }
+        if (url === "https://api.github.com/user") {
+          return Response.json({ id: 987654, login: "newbuilder", email: null });
+        }
+        if (url === "https://api.github.com/user/emails") {
+          return Response.json([{ email: "builder@example.com", primary: true, verified: true }]);
+        }
+        throw new Error(`Unexpected fetch: ${url}`);
+      },
+      async () => {
+        const res = await h.callApp("https://port4.dev/api/auth/github/callback?code=abc&state=state123", {
+          headers: { Cookie: "port4_oauth_state=state123" }
+        });
+        assert.equal(res.status, 302);
+        await h.flush();
+      }
+    );
+    assert.equal(h.sentEmails.length, 1);
+    assert.equal(h.sentEmails[0].from.email, "joronimo@port4.dev");
+    assert.equal(h.sentEmails[0].replyTo, "joronimo@port4.dev");
+    assert.equal(h.sentEmails[0].to, "builder@example.com");
+    assert.match(h.sentEmails[0].subject, /Welcome to Port4/i);
+  } finally {
+    h.close();
+  }
+});
+
+registerTest("T1-EML-02", "F11", 1, async () => {
+  const h = createHarness({ STRIPE_WEBHOOK_SECRET: "whsec_card_test_1234567890" });
+  try {
+    const u = await h.seedUser();
+    await h.db
+      .prepare("UPDATE users SET email = ?, billing_customer_id = ? WHERE id = ?")
+      .bind("cardholder@example.com", "cus_card_1", u.id)
+      .run();
+
+    const ts = Math.floor(Date.now() / 1000);
+    const evtBody = JSON.stringify({
+      id: "evt_pm_1",
+      type: "payment_method.attached",
+      data: {
+        object: {
+          customer: "cus_card_1",
+          card: { brand: "visa", last4: "4242" }
+        }
+      }
+    });
+    const sig = await cryptoMod.hmacSha256Hex("whsec_card_test_1234567890", `${ts}.${evtBody}`);
+    const res = await h.callApp("https://port4.dev/api/webhooks/stripe", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "Stripe-Signature": `t=${ts},v1=${sig}`
+      },
+      body: evtBody
+    });
+    assert.equal(res.status, 200);
+    await h.flush();
+
+    assert.equal(h.sentEmails.length, 1);
+    assert.equal(h.sentEmails[0].from.email, "joronimo@port4.dev");
+    assert.equal(h.sentEmails[0].to, "cardholder@example.com");
+    assert.match(h.sentEmails[0].text, /VISA ending in 4242/);
+  } finally {
+    h.close();
+  }
+});
+
+registerTest("T1-EML-03", "F11", 1, async () => {
+  const h = createHarness();
+  try {
+    const admin = await h.seedUser({ isAdmin: 1, email: "joronimo@port4.dev" });
+    const rawMime = "From: partner@example.com\r\nTo: info@port4.dev\r\nSubject: Enterprise inquiry\r\n\r\nHello Port4 team!";
+    const fakeMsg = {
+      from: "partner@example.com",
+      to: "info@port4.dev",
+      headers: new Headers({
+        subject: "Enterprise inquiry",
+        "message-id": "<partner-1@example.com>"
+      }),
+      raw: new Response(rawMime).body,
+      rawSize: rawMime.length,
+      setReject() {},
+      async forward() {},
+      async reply() {}
+    };
+    await workerEntry.email(fakeMsg, h.env);
+
+    const listRes = await h.callApp("https://port4.dev/api/admin/emails", {
+      headers: { Cookie: admin.cookie }
+    });
+    assert.equal(listRes.status, 200);
+    const listData = await listRes.json();
+    assert.equal(listData.mailbox, "joronimo@port4.dev");
+    assert.equal(listData.emails.length, 1);
+    assert.equal(listData.emails[0].sender, "partner@example.com");
+    assert.equal(listData.emails[0].recipient, "info@port4.dev");
+    assert.match(listData.emails[0].text_body, /Hello Port4 team!/);
+
+    const sendRes = await h.callApp("https://port4.dev/api/admin/emails/send", {
+      method: "POST",
+      headers: {
+        Origin: "https://port4.dev",
+        Cookie: admin.cookie,
+        "Content-Type": "application/json"
+      },
+      body: JSON.stringify({
+        to: "partner@example.com",
+        subject: "Re: Enterprise inquiry",
+        text: "Thanks for reaching out!",
+        in_reply_to: "<partner-1@example.com>"
+      })
+    });
+    assert.equal(sendRes.status, 200);
+    assert.equal(h.sentEmails.length, 1);
+    assert.equal(h.sentEmails[0].from.email, "joronimo@port4.dev");
+    assert.equal(h.sentEmails[0].headers["In-Reply-To"], "<partner-1@example.com>");
+  } finally {
+    h.close();
+  }
 });
 
 registerTest("T1-F11-02", "F11", 1, async () => {
@@ -2821,7 +3174,7 @@ registerTest("T1-F14-03", "F14", 1, async () => {
 
 registerTest("T1-F14-04", "F14", 1, async () => {
   assert.equal(MIGRATION_FILES[0], "0001_init.sql");
-  assert.equal(MIGRATION_FILES[MIGRATION_FILES.length - 1], "0010_ops_billing_and_hygiene.sql");
+  assert.equal(MIGRATION_FILES[MIGRATION_FILES.length - 1], "0012_enterprise_pq_and_ledger.sql");
 });
 
 registerTest("T1-F14-05", "F14", 1, async () => {

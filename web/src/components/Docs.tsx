@@ -193,7 +193,7 @@ console.log(await res.json());`}
             <code className="font-mono text-xs">execute</code>). Enable{" "}
             <strong>Visa TAP Verified Agent</strong> (<code className="font-mono text-xs">require_visa_tap</code>
             {" "}with optional <code className="font-mono text-xs">allow_tap_simulated</code> for sandbox keys)
-            to verify RFC 9421 Ed25519 signatures (<code className="font-mono text-xs">Signature-Input</code>,{" "}
+            to verify RFC 9421 ML-DSA / Ed25519 signatures (<code className="font-mono text-xs">Signature-Input</code>,{" "}
             <code className="font-mono text-xs">Signature</code>,{" "}
             <code className="font-mono text-xs">Content-Digest</code>,{" "}
             <code className="font-mono text-xs">Signature-Agent</code>) against{" "}

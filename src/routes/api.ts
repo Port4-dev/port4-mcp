@@ -18,6 +18,7 @@ import {
   usdToAtomicUsdc
 } from "../lib/crypto";
 import { normalizeAccessTeamDomain } from "../lib/cloudflare-access";
+import { sendCardConnectedEmail } from "../lib/email";
 import { parseOpenApiSpecToTools, parseOpenApiTextOrObject } from "../lib/openapi-import";
 import {
   SUPPORTED_NETWORKS,
@@ -271,6 +272,9 @@ apiRoutes.post("/webhooks/stripe", async (c) => {
       object?: {
         client_reference_id?: string | null;
         customer?: string | null;
+        customer_email?: string | null;
+        customer_details?: { email?: string | null } | null;
+        card?: { brand?: string | null; last4?: string | null } | null;
         metadata?: { user_id?: string };
       };
     };
@@ -297,6 +301,81 @@ apiRoutes.post("/webhooks/stripe", async (c) => {
       ).bind(auditId, userId, userId, JSON.stringify({ event_id: event.id, customer: customerId }))
     ]);
     await syncUserTenantsToKv(c.env, userId);
+
+    const userRow = await c.env.DB.prepare("SELECT login, email FROM users WHERE id = ? LIMIT 1")
+      .bind(userId)
+      .first<{ login: string; email: string | null }>();
+    const recipient = (
+      userRow?.email ||
+      obj?.customer_details?.email ||
+      obj?.customer_email ||
+      ""
+    ).trim();
+    if (recipient) {
+      c.executionCtx.waitUntil(
+        sendCardConnectedEmail(c.env, {
+          to: recipient,
+          login: userRow?.login ?? null,
+          plan: "pro",
+          cardBrand: obj?.card?.brand ?? null,
+          cardLast4: obj?.card?.last4 ?? null,
+          appUrl: c.env.APP_URL
+        })
+      );
+    }
+  } else if (
+    event.type === "payment_method.attached" ||
+    event.type === "setup_intent.succeeded"
+  ) {
+    const targetUser = userId
+      ? await c.env.DB.prepare("SELECT id, login, email, plan FROM users WHERE id = ? LIMIT 1")
+          .bind(userId)
+          .first<{ id: string; login: string; email: string | null; plan: string }>()
+      : customerId
+        ? await c.env.DB.prepare(
+            "SELECT id, login, email, plan FROM users WHERE billing_customer_id = ? LIMIT 1"
+          )
+            .bind(customerId)
+            .first<{ id: string; login: string; email: string | null; plan: string }>()
+        : null;
+    if (targetUser) {
+      const auditId = `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
+      await c.env.DB.prepare(
+        `INSERT INTO audit_logs (id, actor_user_id, action, target_type, target_id, metadata_json)
+         VALUES (?, ?, 'billing.card_connected', 'user', ?, ?)`
+      )
+        .bind(
+          auditId,
+          targetUser.id,
+          targetUser.id,
+          JSON.stringify({
+            event_id: event.id,
+            event_type: event.type,
+            customer: customerId,
+            card_brand: obj?.card?.brand ?? null,
+            card_last4: obj?.card?.last4 ?? null
+          })
+        )
+        .run();
+      const recipient = (
+        targetUser.email ||
+        obj?.customer_details?.email ||
+        obj?.customer_email ||
+        ""
+      ).trim();
+      if (recipient) {
+        c.executionCtx.waitUntil(
+          sendCardConnectedEmail(c.env, {
+            to: recipient,
+            login: targetUser.login,
+            plan: targetUser.plan,
+            cardBrand: obj?.card?.brand ?? null,
+            cardLast4: obj?.card?.last4 ?? null,
+            appUrl: c.env.APP_URL
+          })
+        );
+      }
+    }
   } else if (event.type === "customer.subscription.deleted") {
     const targetUser = userId
       ? { id: userId }
@@ -341,8 +420,8 @@ apiRoutes.post("/billing/upgrade", requireScope("tenant:write"), async (c) => {
     return c.json(
       {
         error: "stripe_not_configured",
-        message: "Self-serve Stripe billing is not enabled on this deployment. Contact info@port4.dev for a Pro plan upgrade.",
-        contact: "info@port4.dev"
+        message: "Self-serve Stripe billing is not enabled on this deployment. Contact joronimo@port4.dev for a Pro plan upgrade.",
+        contact: "joronimo@port4.dev"
       },
       501
     );

@@ -1,7 +1,7 @@
 /**
  * Visa Trusted Agent Protocol (TAP RFC 9421) Verifier for Cloudflare Workers (100% Web Crypto API)
  * Built on Visa CLI's reference verifier specification (`https://app.visacli.sh/docs/verifier-code.md`):
- * - Verifies `sig2` (and `sig1`) Ed25519 RFC 9421 HTTP Message Signatures via Web Crypto.
+ * - Verifies `sig2` (and `sig1`) post-quantum ML-DSA (`ml-dsa-44`/`65`/`87`) and legacy Ed25519 RFC 9421 HTTP Message Signatures via Web Crypto.
  * - Supports both `tag="agent-browser-auth"` (60s identity requests) and `tag="agent-payer-auth"` (300s/480s paid requests).
  * - Resolves agent public keys from `https://auth.visacli.sh/v1/tap/registry/keys/{keyid}`.
  * - Computes and verifies RFC 7638 JWK SHA-256 thumbprints (`jkt`) locally.
@@ -162,7 +162,7 @@ export function refusal(
 const HOST_RE =
   /^(?:[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)*|\[[0-9a-f:]+\])(?::[1-9][0-9]{0,4})?$/;
 const INPUT_RE =
-  /^(sig2|sig1)=\(([^)]+)\);created=(\d+);expires=(\d+);keyid="([A-Za-z0-9_-]{43}|[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})";alg="(ed25519|Ed25519)";nonce="([A-Za-z0-9+/]{43}=)";tag="(agent-browser-auth|agent-payer-auth)"$/;
+  /^(sig2|sig1)=\(([^)]+)\);created=(\d+);expires=(\d+);keyid="([A-Za-z0-9_-]{43}|[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})";alg="(ml-dsa-44|ml-dsa-65|ml-dsa-87|ML-DSA-44|ML-DSA-65|ML-DSA-87|ed25519|Ed25519)";nonce="([A-Za-z0-9+/]{43}=)";tag="(agent-browser-auth|agent-payer-auth)"$/;
 const SIGNATURE_RE =
   /^(sig2|sig1)=:((?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?|[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=):$/;
 const CORE_IDENTITY = ["@method", "@scheme", "@authority", "@path", "@query", "content-digest"];
@@ -369,8 +369,41 @@ function normalTarget(publicOrigin: string, target: string): URL | null {
   return url;
 }
 
+export type TapSignatureAlg = "ml-dsa-44" | "ml-dsa-65" | "ml-dsa-87" | "ed25519";
+type MlDsaWebCryptoAlg = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
+
+const TAP_WEBCRYPTO_ALG_MAP: Record<TapSignatureAlg, MlDsaWebCryptoAlg | "Ed25519"> = {
+  "ml-dsa-44": "ML-DSA-44",
+  "ml-dsa-65": "ML-DSA-65",
+  "ml-dsa-87": "ML-DSA-87",
+  ed25519: "Ed25519"
+};
+
+function normalizeTapAlg(raw: unknown): TapSignatureAlg | null {
+  if (typeof raw !== "string") return null;
+  const lower = raw.toLowerCase();
+  if (
+    lower === "ml-dsa-44" ||
+    lower === "ml-dsa-65" ||
+    lower === "ml-dsa-87" ||
+    lower === "ed25519"
+  ) {
+    return lower;
+  }
+  return null;
+}
+
 export async function computeEd25519JwkThumbprint(xBase64Url: string): Promise<string> {
   const canonical = JSON.stringify({ crv: "Ed25519", kty: "OKP", x: xBase64Url });
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(canonical));
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+export async function computeMlDsaJwkThumbprint(
+  alg: MlDsaWebCryptoAlg,
+  pubBase64Url: string
+): Promise<string> {
+  const canonical = JSON.stringify({ alg, kty: "AKP", pub: pubBase64Url });
   const digest = await crypto.subtle.digest("SHA-256", encoder.encode(canonical));
   return bytesToBase64Url(new Uint8Array(digest));
 }
@@ -410,6 +443,34 @@ async function importEd25519FromBase64Pem(
   }
 }
 
+async function importMlDsaFromBase64Pem(
+  base64Pem: string,
+  webAlg: MlDsaWebCryptoAlg
+): Promise<{ cryptoKey: CryptoKey; thumbprint: string } | null> {
+  try {
+    const pemText = decoder.decode(base64ToBytes(base64Pem));
+    const b64Body = pemText
+      .replace(/-----BEGIN PUBLIC KEY-----/g, "")
+      .replace(/-----END PUBLIC KEY-----/g, "")
+      .replace(/\s+/g, "");
+    const spki = base64ToBytes(b64Body);
+    const spkiBuf = spki.buffer.slice(spki.byteOffset, spki.byteOffset + spki.byteLength) as ArrayBuffer;
+    const cryptoKey = await crypto.subtle.importKey(
+      "spki",
+      spkiBuf,
+      { name: webAlg } as Parameters<SubtleCrypto["importKey"]>[2],
+      true,
+      ["verify"]
+    );
+    const jwk = (await crypto.subtle.exportKey("jwk", cryptoKey)) as JsonWebKey & { pub?: string };
+    if (typeof jwk.pub !== "string" || jwk.pub.length === 0) return null;
+    const thumbprint = await computeMlDsaJwkThumbprint(webAlg, jwk.pub);
+    return { cryptoKey, thumbprint };
+  } catch {
+    return null;
+  }
+}
+
 interface ParsedListing {
   listed?: boolean;
   unavailable?: boolean;
@@ -428,7 +489,8 @@ interface ParsedListing {
     expirationDate: string | null;
   };
   cryptoKey?: CryptoKey;
-  algorithm?: string;
+  algorithm?: TapSignatureAlg;
+  webCryptoAlg?: MlDsaWebCryptoAlg | "Ed25519";
   thumbprint?: string;
 }
 
@@ -453,7 +515,7 @@ async function readListing(
     ) {
       return null;
     }
-    if (key.status !== "active" || key.algorithm !== "ed25519") return null;
+    if (key.status !== "active" || normalizeTapAlg(key.algorithm) === null) return null;
     if (key.expirationDate != null && expirySeconds(key.expirationDate) === null) return null;
   }
   const key =
@@ -464,6 +526,7 @@ async function readListing(
             id: string;
             jkt: string;
             publicKey: string;
+            algorithm: string;
             expirationDate: string | null;
           }>
         ).find((k) => k.id === keyId || k.jkt === keyId);
@@ -474,13 +537,20 @@ async function readListing(
     simulated: doc.simulated === true
   };
   if (!key) return { agent: agentObj };
-  const imported = await importEd25519FromBase64Pem(key.publicKey);
+  const normalizedAlg = normalizeTapAlg(key.algorithm);
+  if (!normalizedAlg) return null;
+  const webCryptoAlg = TAP_WEBCRYPTO_ALG_MAP[normalizedAlg];
+  const imported =
+    normalizedAlg === "ed25519"
+      ? await importEd25519FromBase64Pem(key.publicKey)
+      : await importMlDsaFromBase64Pem(key.publicKey, webCryptoAlg as MlDsaWebCryptoAlg);
   if (!imported) return null;
   return {
     agent: agentObj,
     key,
     cryptoKey: imported.cryptoKey,
-    algorithm: "ed25519",
+    algorithm: normalizedAlg,
+    webCryptoAlg,
     thumbprint: imported.thumbprint
   };
 }
@@ -490,9 +560,14 @@ async function signatureVerifies(
   base: Uint8Array,
   signature: Uint8Array
 ): Promise<boolean> {
-  if (!found.cryptoKey) return false;
+  if (!found.cryptoKey || !found.webCryptoAlg) return false;
   try {
-    return await crypto.subtle.verify({ name: "Ed25519" }, found.cryptoKey, signature, base);
+    return await crypto.subtle.verify(
+      { name: found.webCryptoAlg } as Parameters<SubtleCrypto["verify"]>[0],
+      found.cryptoKey,
+      signature,
+      base
+    );
   } catch {
     return false;
   }
@@ -560,6 +635,11 @@ export function createTapVerifier(options: {
   registryOrigin?: string;
   allowedSignatureAgents?: string[];
   acceptSimulated?: boolean;
+  /**
+   * Allow legacy Ed25519 TAP signatures while the Visa TAP Directory transitions to ML-DSA.
+   * Set to `false` to enforce post-quantum ML-DSA-only verification.
+   */
+  allowLegacyEd25519?: boolean;
   reserveNonce: (nonceKey: string, expiresEpochSec: number) => Promise<boolean>;
   now?: () => number;
   fetchImpl?: typeof fetch;
@@ -572,6 +652,7 @@ export function createTapVerifier(options: {
     '"https://agenticdirectory.visa.com"'
   ];
   const acceptSimulated = options.acceptSimulated ?? false;
+  const allowLegacyEd25519 = options.allowLegacyEd25519 ?? true;
   const now = options.now ?? (() => Math.floor(Date.now() / 1000));
   const fetchImpl = options.fetchImpl ?? fetch;
   const cacheSeconds = options.cacheSeconds ?? 60;
@@ -650,7 +731,9 @@ export function createTapVerifier(options: {
         return refusal("signature_input_format");
       }
       const keyId = parsed[5];
-      const alg = "ed25519";
+      const alg = normalizeTapAlg(parsed[6]);
+      if (!alg) return refusal("signature_input_format");
+      if (alg === "ed25519" && !allowLegacyEd25519) return refusal("algorithm_mismatch");
       const nonce = parsed[7];
       const tag = parsed[8] as "agent-browser-auth" | "agent-payer-auth";
 
