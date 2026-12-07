@@ -109,7 +109,7 @@ function extractTenantSubdomain(c: Context<AppEnv>): string | null {
     const host = rawHost.toLowerCase().split(",")[0].trim().split(":")[0];
     if (host.endsWith(".port4.dev")) {
       const sub = host.slice(0, -".port4.dev".length);
-      if (sub && sub !== "www") {
+      if (sub && sub !== "www" && sub !== "staging") {
         return sub;
       }
     }
