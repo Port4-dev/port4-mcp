@@ -126,7 +126,16 @@
 		// on account 34eff427e2830dfba1ed210a8ef4d567 (NEVER shares D1, KV, or Queues with production).
 		"staging": {
 			"name": "port4-gateway-staging",
-			"routes": [],
+			"routes": [
+				{
+					"pattern": "staging.port4.dev",
+					"custom_domain": true
+				},
+				{
+					"pattern": "staging.port4.dev/*",
+					"zone_name": "port4.dev"
+				}
+			],
 			"vars": {
 				"ENVIRONMENT": "staging",
 				"APP_URL": "https://staging.port4.dev",
