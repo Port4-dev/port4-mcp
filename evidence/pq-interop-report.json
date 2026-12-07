@@ -1,0 +1,150 @@
+{
+  "schema": "port4.pq-interop-evidence.v1",
+  "generatedAt": "2026-12-06T23:37:54.019Z",
+  "runtime": {
+    "nodeVersion": "v24.21.0",
+    "opensslVersion": "3.5.8"
+  },
+  "fipsCertificationDisclaimer": "This report proves cross-implementation algorithmic interoperability against OpenSSL 3.5 FIPS 203/204 primitives and specification lengths. It is NOT a NIST CMVP FIPS 140-3 laboratory certification.",
+  "supportedAlgorithms": {
+    "ML-DSA-44": "verified_interop",
+    "ML-DSA-65": "verified_interop",
+    "ML-DSA-87": "verified_interop",
+    "ML-KEM-768": "verified_interop",
+    "ML-KEM-1024": "verified_interop",
+    "Hybrid-Ed25519+ML-DSA-65": "verified",
+    "Hybrid-X25519+ML-KEM-768": "verified",
+    "Hybrid-X25519+ML-KEM-1024": "verified",
+    "SLH-DSA": "unavailable_in_cloudflare_workers_webcrypto"
+  },
+  "summary": {
+    "total": 12,
+    "passed": 12,
+    "failed": 0
+  },
+  "results": [
+    {
+      "id": "INTEROP-MLDSA-ML-DSA-44-W2O",
+      "category": "FIPS-204-INTEROP",
+      "description": "ML-DSA-44: Port4 Web Crypto sign -> OpenSSL node:crypto verify + FIPS 204 sig length (2420B)",
+      "status": "PASS",
+      "durationMs": 49.5,
+      "details": {
+        "signatureBytes": 2420,
+        "spkiBytes": 1334
+      }
+    },
+    {
+      "id": "INTEROP-MLDSA-ML-DSA-44-O2W",
+      "category": "FIPS-204-INTEROP",
+      "description": "ML-DSA-44: OpenSSL node:crypto sign -> Port4 Web Crypto verifyMlDsa",
+      "status": "PASS",
+      "durationMs": 12.84,
+      "details": {
+        "signatureBytes": 2420
+      }
+    },
+    {
+      "id": "INTEROP-MLDSA-ML-DSA-65-W2O",
+      "category": "FIPS-204-INTEROP",
+      "description": "ML-DSA-65: Port4 Web Crypto sign -> OpenSSL node:crypto verify + FIPS 204 sig length (3309B)",
+      "status": "PASS",
+      "durationMs": 10.82,
+      "details": {
+        "signatureBytes": 3309,
+        "spkiBytes": 1974
+      }
+    },
+    {
+      "id": "INTEROP-MLDSA-ML-DSA-65-O2W",
+      "category": "FIPS-204-INTEROP",
+      "description": "ML-DSA-65: OpenSSL node:crypto sign -> Port4 Web Crypto verifyMlDsa",
+      "status": "PASS",
+      "durationMs": 5.55,
+      "details": {
+        "signatureBytes": 3309
+      }
+    },
+    {
+      "id": "INTEROP-MLDSA-ML-DSA-87-W2O",
+      "category": "FIPS-204-INTEROP",
+      "description": "ML-DSA-87: Port4 Web Crypto sign -> OpenSSL node:crypto verify + FIPS 204 sig length (4627B)",
+      "status": "PASS",
+      "durationMs": 12.84,
+      "details": {
+        "signatureBytes": 4627,
+        "spkiBytes": 2614
+      }
+    },
+    {
+      "id": "INTEROP-MLDSA-ML-DSA-87-O2W",
+      "category": "FIPS-204-INTEROP",
+      "description": "ML-DSA-87: OpenSSL node:crypto sign -> Port4 Web Crypto verifyMlDsa",
+      "status": "PASS",
+      "durationMs": 9.2,
+      "details": {
+        "signatureBytes": 4627
+      }
+    },
+    {
+      "id": "INTEROP-MLKEM-ML-KEM-768-O2W",
+      "category": "FIPS-203-INTEROP",
+      "description": "ML-KEM-768: Web Crypto keygen -> OpenSSL encapsulate -> Web Crypto decapsulate (exact 32B shared secret)",
+      "status": "PASS",
+      "durationMs": 10.38,
+      "details": {
+        "ciphertextBytes": 1088,
+        "sharedSecretBytes": 32
+      }
+    },
+    {
+      "id": "INTEROP-MLKEM-ML-KEM-768-W2O",
+      "category": "FIPS-203-INTEROP",
+      "description": "ML-KEM-768: OpenSSL keygen -> Web Crypto encapsulateBits -> OpenSSL decapsulate (exact 32B shared secret)",
+      "status": "PASS",
+      "durationMs": 2.47,
+      "details": {
+        "ciphertextBytes": 1088,
+        "sharedSecretBytes": 32
+      }
+    },
+    {
+      "id": "INTEROP-MLKEM-ML-KEM-1024-O2W",
+      "category": "FIPS-203-INTEROP",
+      "description": "ML-KEM-1024: Web Crypto keygen -> OpenSSL encapsulate -> Web Crypto decapsulate (exact 32B shared secret)",
+      "status": "PASS",
+      "durationMs": 2.96,
+      "details": {
+        "ciphertextBytes": 1568,
+        "sharedSecretBytes": 32
+      }
+    },
+    {
+      "id": "INTEROP-MLKEM-ML-KEM-1024-W2O",
+      "category": "FIPS-203-INTEROP",
+      "description": "ML-KEM-1024: OpenSSL keygen -> Web Crypto encapsulateBits -> OpenSSL decapsulate (exact 32B shared secret)",
+      "status": "PASS",
+      "durationMs": 4.14,
+      "details": {
+        "ciphertextBytes": 1568,
+        "sharedSecretBytes": 32
+      }
+    },
+    {
+      "id": "HYBRID-DOMAIN-AND-KEY-BINDING",
+      "category": "HYBRID-HARDENING",
+      "description": "Hybrid Ed25519+ML-DSA-65 rejects cross-domain replay and key-thumbprint substitution",
+      "status": "PASS",
+      "durationMs": 8.82,
+      "details": {}
+    },
+    {
+      "id": "HYBRID-KEM-AAD-TAMPER",
+      "category": "HYBRID-HARDENING",
+      "description": "Hybrid X25519+ML-KEM-768 AEAD rejects tampered ciphertext and swapped envelope metadata",
+      "status": "PASS",
+      "durationMs": 19.22,
+      "details": {}
+    }
+  ]
+}

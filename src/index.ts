@@ -9,6 +9,7 @@ import { mcpHeadersMiddleware } from "./middleware/mcp-headers";
 import { x402GateMiddleware } from "./middleware/x402-gate";
 import { handleMcpRequest } from "./routes/mcp";
 import { apiRoutes } from "./routes/api";
+import { enterpriseRoutes } from "./routes/enterprise";
 import { sandboxRoutes } from "./routes/sandbox";
 import {
   controlPlaneCsrfMiddleware,
@@ -18,6 +19,8 @@ import {
 import { edgeRateLimitMiddleware } from "./middleware/rate-limit";
 import { consumeMeteringEvents } from "./lib/metering";
 import { buildTenantOpenApiDocument } from "./lib/mpp-tempo";
+import { handleInboundEmail } from "./lib/email";
+import { buildHealthReport } from "./lib/health";
 export { EdgeRateLimiter, PaymentReplayGuard } from "./durable-objects";
 
 const app = new Hono<AppEnv>();
@@ -50,7 +53,9 @@ const MCP_CORS_ALLOW_HEADERS = [
   "Content-Digest",
   "Signature-Agent",
   "Idempotency-Key",
-  "X-Port4-Tenant"
+  "X-Port4-Tenant",
+  "X-Port4-Agent-Id",
+  "X-Port4-Delegation-Id"
 ];
 
 const MCP_CORS_EXPOSE_HEADERS = [
@@ -157,23 +162,11 @@ const resolveTenantMiddleware = (forcedSubdomain?: string): MiddlewareHandler<Ap
   };
 };
 
-// Health checks (/health and /api/health)
-const healthHandler = (c: Context<AppEnv>) =>
-  c.json({
-    ok: true,
-    service: "port4-gateway",
-    mcpSpec: "2026-07-28",
-    x402Version: 2,
-    network: c.env.X402_NETWORK,
-    capabilities: {
-      codemodeLoader: Boolean(c.env.LOADER),
-      visaTap: true,
-      tempoMpp: true,
-      r2Archive: Boolean(c.env.LEDGER_ARCHIVE),
-      analyticsEngine: Boolean(c.env.GATEWAY_ANALYTICS),
-      mainnetFacilitatorConfigured: Boolean(c.env.X402_MAINNET_FACILITATOR_URL)
-    }
-  });
+// Health checks (/health and /api/health) — honest capability reporting (operational/configured/implemented/degraded/unavailable)
+const healthHandler = async (c: Context<AppEnv>) => {
+  const report = await buildHealthReport(c.env);
+  return c.json(report, report.ok ? 200 : 503);
+};
 
 app.get("/health", healthHandler);
 app.get("/api/health", healthHandler);
@@ -385,6 +378,7 @@ app.use("/api/*", controlPlaneCsrfMiddleware);
 app.route("/auth", authRoutes);
 app.route("/api/auth", authRoutes);
 app.route("/api/admin", adminRoutes);
+app.route("/api", enterpriseRoutes);
 app.route("/api", apiRoutes);
 
 app.all("/api/*", (c) =>
@@ -438,6 +432,9 @@ export default {
   },
   queue(batch: MessageBatch<unknown>, env: AppBindings): Promise<void> {
     return consumeMeteringEvents(batch, env);
+  },
+  email(message: ForwardableEmailMessage, env: AppBindings): Promise<void> {
+    return handleInboundEmail(message, env);
   },
   async scheduled(_controller: ScheduledController, env: AppBindings): Promise<void> {
     await env.DB.prepare(

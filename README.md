@@ -21,7 +21,7 @@ Port4 is an open-source, multi-tenant gateway for Stateless MCP (`2026-07-28`), 
 - **Stateless MCP (`2026-07-28`):** `POST`-only JSON-RPC 2.0, 64 KiB body limit, DNS-rebinding `Origin` checks, header/body consistency validation, cursor-paginated `tools/list`, and free `$0` tools.
 - **Dual payment rails (x402 v2 + Tempo MPP):** Supports 8 EVM USDC chains, 2 Tempo OUSD chains, and 2 Solana SPL USDC chains. Payments settle directly to merchant wallets with durable replay protection (`PaymentReplayGuard` Durable Object).
 - **Cloudflare Code Mode (`@cloudflare/codemode`):** Runs agent JavaScript inside isolated Cloudflare Dynamic Workers (`LOADER`, `globalOutbound: null`) with JSON Schema validation, max sub-call limits, and atomic spend enforcement.
-- **Security and zero trust:** Optional Cloudflare One Access (`x402+oauth_v2`), Visa Trusted Agent Protocol (TAP RFC 9421 Ed25519 + JKT checks), AES-256-GCM encrypted upstream secrets, and HMAC-SHA256 `X-Port4-Signature` outbound signing.
+- **Security and zero trust:** Optional Cloudflare One Access (`x402+oauth_v2`, ML-DSA + RS256 JWKS), Visa Trusted Agent Protocol (TAP RFC 9421 ML-DSA / Ed25519 + JKT checks), HKDF-SHA256 + AES-256-GCM encrypted upstream secrets, and HMAC-SHA256 `X-Port4-Signature` outbound signing.
 - **Async metering ledger:** Cloudflare Queues (`METERING_EVENTS`) deduplicate settled calls into D1 (`processed_metering_events`, `transactions`, `usage_rollups`) with optional R2 NDJSON archiving.
 - **OpenAPI and MCP import:** Import REST APIs from OpenAPI 3.x JSON/YAML (up to 256 KiB) or sync tools directly from an existing MCP server.
 
@@ -37,8 +37,8 @@ AI Agent / IDE (Cursor, Claude Desktop, Windsurf, @x402/fetch, Visa CLI)
   1. Tenant Resolution (KV TENANT_ROUTING cache, D1 fallback)
   2. Rate Limit & Daily Quota (EdgeRateLimiter Durable Object)
   3. MCP 2026-07-28 Validation (64 KiB cap, Origin check)
-  4. Optional Cloudflare One Access (RS256 JWKS + AUD check)
-  5. Optional Visa TAP (RFC 9421 Ed25519 + JKT + DO nonce guard)
+  4. Optional Cloudflare One Access (ML-DSA / RS256 JWKS + AUD check)
+  5. Optional Visa TAP (RFC 9421 ML-DSA / Ed25519 + JKT + DO nonce guard)
   6. Payment Gate & Replay Guard (x402 v2 + Tempo OUSD MPP, 4-state atomic lock)
   7. Execution Engine (direct REST/MCP adapter or Code Mode Dynamic Worker)
   8. Async Metering (METERING_EVENTS Queue -> D1 ledger + optional R2 archive)
@@ -137,6 +137,7 @@ npm run deploy
 | `TEMPO_MAINNET_RPC_URL` / `TEMPO_TESTNET_RPC_URL` | Var / Secret | Tempo JSON-RPC endpoints for OUSD MPP verification |
 | `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRO_PRICE_ID` | Secret | Optional Stripe billing credentials for Pro plan upgrades |
 | `MCP_RATE_LIMIT_PER_MINUTE` | Var | Fallback per-minute rate limit when tenant RPM is unset (default `120`) |
+| `POST_QUANTUM_ONLY` | Var | Set to `"true"` to reject legacy RSA/ECDSA/Ed25519 keys and enforce ML-DSA-only auth |
 
 ---
 
@@ -189,7 +190,7 @@ npm run test:e2e
 
 ## Security
 
-To report a security issue, email **info@port4.dev** instead of opening a public issue.
+To report a security issue, email **joronimo@port4.dev** instead of opening a public issue.
 
 ## License
 

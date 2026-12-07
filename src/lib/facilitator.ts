@@ -9,9 +9,46 @@ export interface FacilitatorEndpointConfig {
   isMainnet: boolean;
   cdpApiKeyId?: string;
   cdpApiKeySecret?: string;
+  allowLegacyKeys?: boolean;
 }
 
 const encoder = new TextEncoder();
+
+// NIST FIPS 204 ML-DSA DER OIDs: 2.16.840.1.101.3.4.3.{17,18,19}
+type MlDsaAlg = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
+
+const ML_DSA_OIDS: ReadonlyArray<{ alg: MlDsaAlg; oid: Uint8Array }> = [
+  {
+    alg: "ML-DSA-44",
+    oid: new Uint8Array([0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11])
+  },
+  {
+    alg: "ML-DSA-65",
+    oid: new Uint8Array([0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12])
+  },
+  {
+    alg: "ML-DSA-87",
+    oid: new Uint8Array([0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13])
+  }
+];
+
+function detectMlDsaAlgFromDer(der: Uint8Array): MlDsaAlg | null {
+  const searchLimit = Math.min(der.byteLength, 48);
+  for (const entry of ML_DSA_OIDS) {
+    const { oid } = entry;
+    for (let i = 0; i <= searchLimit - oid.byteLength; i++) {
+      let match = true;
+      for (let j = 0; j < oid.byteLength; j++) {
+        if (der[i + j] !== oid[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) return entry.alg;
+    }
+  }
+  return null;
+}
 
 // Fixed 16-byte PKCS#8 DER prefix for a 32-byte Ed25519 private key seed (RFC 8410)
 const ED25519_PKCS8_PREFIX = new Uint8Array([
@@ -66,20 +103,24 @@ function wrapSec1EcPrivateKeyToPkcs8(sec1Der: Uint8Array): Uint8Array {
 
 /**
  * Generates a short-lived Coinbase Developer Platform (CDP) JWT using pure Web Crypto (`crypto.subtle`).
- * Supports both Ed25519 (`EdDSA`, base64 32-byte seed or 64-byte keypair) and ECDSA P-256 (`ES256`, PEM).
+ * Supports post-quantum ML-DSA (`ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87` PKCS#8 PEM/DER) as well as
+ * legacy Ed25519 (`EdDSA`, base64 32-byte seed or 64-byte keypair) and ECDSA P-256 (`ES256`, PEM).
  */
 export async function generateCdpJwt(params: {
   apiKeyId: string;
   apiKeySecret: string;
   requestMethod: string;
   requestUrl: string;
+  /** Set to `false` to require ML-DSA PKCS#8 keys and reject legacy ECDSA/Ed25519 keys. */
+  allowLegacyKeys?: boolean;
 }): Promise<string> {
   const parsed = new URL(params.requestUrl);
   const uri = `${params.requestMethod.toUpperCase()} ${parsed.host}${parsed.pathname}`;
   const nowSec = Math.floor(Date.now() / 1000);
   const secret = params.apiKeySecret.replace(/\\n/g, "\n").trim();
+  const allowLegacyKeys = params.allowLegacyKeys !== false;
 
-  let alg: "EdDSA" | "ES256";
+  let alg: MlDsaAlg | "EdDSA" | "ES256";
   let signingKey: CryptoKey;
 
   if (secret.startsWith("-----BEGIN")) {
@@ -89,32 +130,72 @@ export async function generateCdpJwt(params: {
       .replace(/-----END [A-Z0-9 ]+-----/g, "")
       .replace(/\s+/g, "");
     const rawDer = base64ToBytes(pemBody);
-    const pkcs8 = isSec1 ? wrapSec1EcPrivateKeyToPkcs8(rawDer) : rawDer;
-    const pkcs8Buf = pkcs8.buffer.slice(pkcs8.byteOffset, pkcs8.byteOffset + pkcs8.byteLength) as ArrayBuffer;
-    signingKey = await crypto.subtle.importKey(
-      "pkcs8",
-      pkcs8Buf,
-      { name: "ECDSA", namedCurve: "P-256" },
-      false,
-      ["sign"]
-    );
-    alg = "ES256";
+    const mlDsaAlg = isSec1 ? null : detectMlDsaAlgFromDer(rawDer);
+    if (mlDsaAlg) {
+      const pkcs8Buf = rawDer.buffer.slice(
+        rawDer.byteOffset,
+        rawDer.byteOffset + rawDer.byteLength
+      ) as ArrayBuffer;
+      signingKey = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8Buf,
+        { name: mlDsaAlg } as Parameters<SubtleCrypto["importKey"]>[2],
+        false,
+        ["sign"]
+      );
+      alg = mlDsaAlg;
+    } else {
+      if (!allowLegacyKeys) {
+        throw new Error("POST_QUANTUM_ONLY is enabled: CDP_API_KEY_SECRET must be an ML-DSA PKCS#8 key.");
+      }
+      const pkcs8 = isSec1 ? wrapSec1EcPrivateKeyToPkcs8(rawDer) : rawDer;
+      const pkcs8Buf = pkcs8.buffer.slice(
+        pkcs8.byteOffset,
+        pkcs8.byteOffset + pkcs8.byteLength
+      ) as ArrayBuffer;
+      signingKey = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8Buf,
+        { name: "ECDSA", namedCurve: "P-256" },
+        false,
+        ["sign"]
+      );
+      alg = "ES256";
+    }
   } else {
     const raw = base64ToBytes(secret);
-    if (raw.byteLength !== 32 && raw.byteLength !== 64) {
-      throw new Error("CDP_API_KEY_SECRET must be a valid Ed25519 base64 key or ECDSA PEM key.");
+    const mlDsaAlg = detectMlDsaAlgFromDer(raw);
+    if (mlDsaAlg) {
+      const pkcs8Buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
+      signingKey = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8Buf,
+        { name: mlDsaAlg } as Parameters<SubtleCrypto["importKey"]>[2],
+        false,
+        ["sign"]
+      );
+      alg = mlDsaAlg;
+    } else {
+      if (!allowLegacyKeys) {
+        throw new Error("POST_QUANTUM_ONLY is enabled: CDP_API_KEY_SECRET must be an ML-DSA PKCS#8 key.");
+      }
+      if (raw.byteLength !== 32 && raw.byteLength !== 64) {
+        throw new Error(
+          "CDP_API_KEY_SECRET must be a valid ML-DSA PKCS#8 key, Ed25519 base64 key, or ECDSA PEM key."
+        );
+      }
+      const pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.byteLength + 32);
+      pkcs8.set(ED25519_PKCS8_PREFIX, 0);
+      pkcs8.set(raw.subarray(0, 32), ED25519_PKCS8_PREFIX.byteLength);
+      signingKey = await crypto.subtle.importKey(
+        "pkcs8",
+        pkcs8.buffer,
+        { name: "Ed25519" },
+        false,
+        ["sign"]
+      );
+      alg = "EdDSA";
     }
-    const pkcs8 = new Uint8Array(ED25519_PKCS8_PREFIX.byteLength + 32);
-    pkcs8.set(ED25519_PKCS8_PREFIX, 0);
-    pkcs8.set(raw.subarray(0, 32), ED25519_PKCS8_PREFIX.byteLength);
-    signingKey = await crypto.subtle.importKey(
-      "pkcs8",
-      pkcs8.buffer,
-      { name: "Ed25519" },
-      false,
-      ["sign"]
-    );
-    alg = "EdDSA";
   }
 
   const headerB64 = encodeBase64UrlJson({
@@ -135,7 +216,13 @@ export async function generateCdpJwt(params: {
   const sigBuf =
     alg === "EdDSA"
       ? await crypto.subtle.sign({ name: "Ed25519" }, signingKey, signingInput)
-      : await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signingKey, signingInput);
+      : alg === "ES256"
+        ? await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signingKey, signingInput)
+        : await crypto.subtle.sign(
+            { name: alg } as Parameters<SubtleCrypto["sign"]>[0],
+            signingKey,
+            signingInput
+          );
 
   return `${headerB64}.${payloadB64}.${bytesToBase64Url(new Uint8Array(sigBuf))}`;
 }
@@ -189,7 +276,8 @@ export function resolveFacilitatorConfig(
     headers,
     isMainnet,
     cdpApiKeyId: env.CDP_API_KEY_ID?.trim() || undefined,
-    cdpApiKeySecret: env.CDP_API_KEY_SECRET?.trim() || undefined
+    cdpApiKeySecret: env.CDP_API_KEY_SECRET?.trim() || undefined,
+    allowLegacyKeys: env.POST_QUANTUM_ONLY !== "true"
   };
 }
 
@@ -208,7 +296,8 @@ async function buildRequestHeaders(
       apiKeyId: config.cdpApiKeyId,
       apiKeySecret: config.cdpApiKeySecret,
       requestMethod: method,
-      requestUrl: url
+      requestUrl: url,
+      allowLegacyKeys: config.allowLegacyKeys
     });
     headers["Authorization"] = `Bearer ${jwt}`;
   }

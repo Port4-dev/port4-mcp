@@ -1,0 +1,72 @@
+{
+  "schema": "port4.adversarial-security-evidence.v1",
+  "generatedAt": "2026-12-06T23:37:59.008Z",
+  "runtime": {
+    "nodeVersion": "v24.21.0",
+    "platform": "win32",
+    "arch": "x64"
+  },
+  "summary": {
+    "total": 8,
+    "passed": 8,
+    "failed": 0
+  },
+  "results": [
+    {
+      "id": "ADV-01",
+      "severity": "HIGH",
+      "description": "Concurrent delegation pre-debit prevents double-spend (10 parallel $1 calls on $5 cap -> exactly 5 pass)",
+      "status": "PASS",
+      "durationMs": 2.28
+    },
+    {
+      "id": "ADV-02",
+      "severity": "HIGH",
+      "description": "Exact BigInt financial formatting preserves full precision with zero IEEE-754 float drift",
+      "status": "PASS",
+      "durationMs": 0.37
+    },
+    {
+      "id": "ADV-03",
+      "severity": "HIGH",
+      "description": "Policy engine blocks unauthorized networks, simulated payments, and missing PQ auth",
+      "status": "PASS",
+      "durationMs": 1.57
+    },
+    {
+      "id": "ADV-04",
+      "severity": "MEDIUM",
+      "description": "Security telemetry logger redacts secrets, Bearer tokens, p4_ keys, and encrypted ciphertexts",
+      "status": "PASS",
+      "durationMs": 8.9
+    },
+    {
+      "id": "ADV-05",
+      "severity": "HIGH",
+      "description": "Suite negotiation blocks classical downgrade under POST_QUANTUM_ONLY policy",
+      "status": "PASS",
+      "durationMs": 2.14
+    },
+    {
+      "id": "ADV-06",
+      "severity": "HIGH",
+      "description": "Policy engine allow rules NEVER authorize requests violating requirePostQuantum, requireVisaTap, blockSimulated, maxRiskScore, or maxDelegationDepth + default-deny mode",
+      "status": "PASS",
+      "durationMs": 1.18
+    },
+    {
+      "id": "ADV-07",
+      "severity": "HIGH",
+      "description": "Financial ledger BigInt aggregation avoids 2^53 overflow and chain verifier detects modified, missing, reordered, and cross-tenant events",
+      "status": "PASS",
+      "durationMs": 34.9
+    },
+    {
+      "id": "ADV-08",
+      "severity": "MEDIUM",
+      "description": "CodeQL regression: email validator runs in linear time (ReDoS-immune) and rejects malformed addresses",
+      "status": "PASS",
+      "durationMs": 0.65
+    }
+  ]
+}

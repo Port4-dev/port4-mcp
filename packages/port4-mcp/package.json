@@ -3,7 +3,7 @@
   "version": "1.0.0",
   "description": "Official CLI & STDIO-to-HTTP x402 MCP Bridge for Port4 (port4.dev) — connect Cursor, Claude Desktop, and Windsurf to Paid MCP & Cloudflare Code Mode servers with client-side spend caps.",
   "license": "MIT",
-  "author": "Port4 <info@port4.dev> (https://port4.dev)",
+  "author": "Port4 <joronimo@port4.dev> (https://port4.dev)",
   "homepage": "https://port4.dev/docs",
   "repository": {
     "type": "git",

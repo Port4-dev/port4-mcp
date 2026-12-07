@@ -336,6 +336,38 @@ async function main() {
     assert.equal(sandboxJson.step3_200?.status, 200);
     console.log("[E2E-06] PASS: POST /api/sandbox/run -> 200 OK (simulated=true, basescanUrl=null)");
 
+    const pqReadinessRes = await fetch(`${baseUrl}/api/crypto/readiness`);
+    assert.equal(pqReadinessRes.status, 200);
+    const pqReadinessJson = await pqReadinessRes.json();
+    assert.equal(pqReadinessJson.ok, true);
+    assert.equal(pqReadinessJson.runtimeSupport?.slhDsa, false, "SLH-DSA must be reported honestly as false in workerd");
+
+    const pqSelfTestRes = await fetch(`${baseUrl}/api/crypto/self-test`);
+    assert.equal(pqSelfTestRes.status, 200);
+    const pqSelfTestJson = await pqSelfTestRes.json();
+    assert.equal(pqSelfTestJson.ok, true, `Workerd PQ self-test failed: ${JSON.stringify(pqSelfTestJson)}`);
+    assert.equal(pqSelfTestJson.supportedCount, 4, "All 4 PQ & Hybrid suites must execute inside real Workerd");
+    assert.equal(pqSelfTestJson.passedCount, 4, "All 4 PQ & Hybrid suites must pass inside real Workerd");
+    console.log(
+      `[E2E-06] PASS: GET /api/crypto/self-test in real Workerd -> 200 OK (provider=${pqSelfTestJson.pqRuntime?.pqProvider}, supported=${pqSelfTestJson.supportedCount}, passed=${pqSelfTestJson.passedCount}, slhDsa=${pqSelfTestJson.pqRuntime?.slhDsa})`
+    );
+
+    const evidenceDir = path.join(ROOT, "evidence");
+    if (fs.existsSync(evidenceDir)) {
+      fs.writeFileSync(
+        path.join(evidenceDir, "workerd-pq-runtime-report.json"),
+        JSON.stringify(
+          {
+            schema: "port4.workerd-pq-runtime-evidence.v1",
+            generatedAt: new Date().toISOString(),
+            ...pqSelfTestJson
+          },
+          null,
+          2
+        ) + "\n"
+      );
+    }
+
     await testStdioBridge(`${baseUrl}/mcp/demo`);
     console.log("[E2E-06] PASS: STDIO CLI bridge (`cli/port4-mcp.mjs`) against local workerd passed.");
 

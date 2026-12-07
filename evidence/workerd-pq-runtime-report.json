@@ -1,0 +1,54 @@
+{
+  "schema": "port4.workerd-pq-runtime-evidence.v1",
+  "generatedAt": "2026-12-06T23:40:31.352Z",
+  "ok": true,
+  "runtime": "cloudflare-workerd",
+  "pqRuntime": {
+    "mlDsa44": true,
+    "mlDsa65": true,
+    "mlDsa87": true,
+    "mlKem768": true,
+    "mlKem1024": true,
+    "slhDsa": false,
+    "ed25519": true,
+    "x25519": true,
+    "pqProvider": "noble-post-quantum",
+    "nativeWebCryptoPq": false
+  },
+  "supportedCount": 4,
+  "passedCount": 4,
+  "checks": [
+    {
+      "name": "ml-dsa-65-sign-verify-tamper",
+      "supported": true,
+      "passed": true,
+      "durationMs": 293
+    },
+    {
+      "name": "ml-dsa-87-sign-verify-tamper",
+      "supported": true,
+      "passed": true,
+      "durationMs": 136
+    },
+    {
+      "name": "hybrid-ed25519-ml-dsa-65-domain-and-tamper",
+      "supported": true,
+      "passed": true,
+      "durationMs": 43
+    },
+    {
+      "name": "hybrid-x25519-ml-kem-768-seal-open-aad",
+      "supported": true,
+      "passed": true,
+      "durationMs": 110
+    },
+    {
+      "name": "slh-dsa-fips-205",
+      "supported": false,
+      "passed": false,
+      "durationMs": 0,
+      "error": "algorithm_unavailable_in_runtime"
+    }
+  ],
+  "executedAt": "2026-12-06T23:40:31.331Z"
+}

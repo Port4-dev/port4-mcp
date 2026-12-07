@@ -8,11 +8,20 @@ import type {
 } from "../types";
 import { executeInternalSandboxTool } from "./sandbox";
 import {
-  decryptSecretAtRest,
+  decryptSecretWithKeyRing,
   hmacSha256Hex,
   isValidCustomAuthHeaderName,
+  resolveEncryptionKeyRing,
   sha256Hex
 } from "../lib/crypto";
+import {
+  debitD1DelegationChain,
+  refundD1DelegationChain,
+  verifyD1DelegationForCall
+} from "../lib/agent-identity";
+import { evaluateZeroTrustPolicy, type PolicyRuleRecord } from "../lib/policy-engine";
+import { evaluateAgentRisk } from "../lib/risk-engine";
+import { emitSecurityEvent } from "../lib/security-events";
 import { writeGatewayAnalytics } from "../lib/metering";
 import { resolveUsdcAsset } from "../middleware/x402-gate";
 import {
@@ -115,7 +124,7 @@ function safeParseSchema(raw: string): Record<string, unknown> {
  * Injects configurable upstream authentication headers + Port4 HMAC-SHA256 signature.
  */
 async function dispatchUpstreamTool(params: {
-  jwtSecret: string;
+  env: AppEnv["Bindings"];
   tenant: TenantRoutingRecord;
   tool: ToolRecord;
   args: Record<string, unknown>;
@@ -130,11 +139,11 @@ async function dispatchUpstreamTool(params: {
     agentName: string;
   };
 }): Promise<unknown> {
-  const { jwtSecret, tenant, tool, args, receipt, colo, requestId, idempotencyKey, tapVerified } =
+  const { env, tenant, tool, args, receipt, colo, requestId, idempotencyKey, tapVerified } =
     params;
 
   if (tenant.upstream_base_url === "internal://sandbox" || tool.source_type === "internal") {
-    return executeInternalSandboxTool(tool.name, args, colo);
+    return await executeInternalSandboxTool(tool.name, args, colo);
   }
 
   if (tenant.require_upstream_verified === 1 && tenant.upstream_verified !== 1) {
@@ -168,9 +177,12 @@ async function dispatchUpstreamTool(params: {
     }
   }
 
-  // Decrypt and inject upstream credentials if configured by the tenant owner
+  // Decrypt and inject upstream credentials if configured by the tenant owner (KMS v3 key ring + optional plaintext rejection)
   if (tenant.upstream_auth_secret && tenant.upstream_auth_type !== "none") {
-    const decryptedSecret = await decryptSecretAtRest(tenant.upstream_auth_secret, jwtSecret);
+    const keyRing = resolveEncryptionKeyRing(env);
+    const decryptedSecret = await decryptSecretWithKeyRing(tenant.upstream_auth_secret, keyRing, {
+      rejectPlaintext: env.REJECT_PLAINTEXT_SECRETS === "true"
+    });
     if (tenant.upstream_auth_type === "bearer") {
       upstreamHeaders["Authorization"] = `Bearer ${decryptedSecret}`;
     } else if (
@@ -396,6 +408,167 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
       );
     }
 
+    // Enforce hierarchical Agent Delegation chain when X-Port4-Delegation-Id header is supplied
+    // Uses atomic pre-debit BEFORE upstream execution to eliminate TOCTOU double-spend races.
+    const delegationIdHeader = c.req.header("X-Port4-Delegation-Id")?.trim();
+    const agentIdHeader = c.req.header("X-Port4-Agent-Id")?.trim() || null;
+    let activeDelegationChainIds: string[] = [];
+    let delegationDepth = 0;
+
+    if (delegationIdHeader) {
+      const delCheck = await verifyD1DelegationForCall({
+        db: c.env.DB,
+        tenantId: tenant.id,
+        delegationId: delegationIdHeader,
+        expectedDelegateAgentId: agentIdHeader,
+        toolName: tool.name,
+        amountAtomic: tool.price_atomic,
+        signingSecret: c.env.JWT_SECRET
+      });
+      if (!delCheck.ok) {
+        emitSecurityEvent({
+          event: "delegation.denied",
+          severity: "high",
+          tenantId: tenant.id,
+          tenantSubdomain: tenant.subdomain,
+          actor: agentIdHeader ?? effectiveReceipt.payer,
+          reason: delCheck.reason ?? "delegation_invalid",
+          metadata: { tool: tool.name, delegationId: delegationIdHeader }
+        });
+        return c.json(
+          {
+            jsonrpc: "2.0",
+            id: mcp.rpcId,
+            error: {
+              code: -32003,
+              message: `Agent delegation denied: ${delCheck.reason ?? "delegation_invalid"}`
+            }
+          },
+          403
+        );
+      }
+      const reserved = await debitD1DelegationChain(
+        c.env.DB,
+        delCheck.chainIds,
+        tool.price_atomic
+      );
+      if (!reserved) {
+        emitSecurityEvent({
+          event: "delegation.denied",
+          severity: "high",
+          tenantId: tenant.id,
+          tenantSubdomain: tenant.subdomain,
+          actor: agentIdHeader ?? effectiveReceipt.payer,
+          reason: "delegation_concurrent_budget_exhausted",
+          metadata: { tool: tool.name, delegationId: delegationIdHeader }
+        });
+        return c.json(
+          {
+            jsonrpc: "2.0",
+            id: mcp.rpcId,
+            error: {
+              code: -32003,
+              message: "Agent delegation denied: delegation_budget_exhausted"
+            }
+          },
+          403
+        );
+      }
+      activeDelegationChainIds = delCheck.chainIds;
+      delegationDepth = delCheck.effectiveDepth;
+    }
+
+    // Evaluate real-time risk score & tenant Zero-Trust Policy Engine BEFORE upstream execution
+    const riskEval = evaluateAgentRisk({
+      amountAtomic: tool.price_atomic,
+      delegationDepth,
+      isSimulatedPayment: effectiveReceipt.mode === "sandbox",
+      upstreamVerified: tenant.upstream_verified === 1,
+      tapVerified: Boolean(tapVerified),
+      requirePostQuantum: c.env.POST_QUANTUM_ONLY === "true"
+    });
+
+    if (riskEval.decision === "block") {
+      if (activeDelegationChainIds.length > 0) {
+        await refundD1DelegationChain(c.env.DB, activeDelegationChainIds, tool.price_atomic);
+      }
+      emitSecurityEvent({
+        event: "risk.blocked",
+        severity: "critical",
+        tenantId: tenant.id,
+        tenantSubdomain: tenant.subdomain,
+        actor: agentIdHeader ?? effectiveReceipt.payer,
+        reason: `risk_score_${riskEval.score}`,
+        metadata: { tool: tool.name, factors: riskEval.factors.map((f) => f.code) }
+      });
+      return c.json(
+        {
+          jsonrpc: "2.0",
+          id: mcp.rpcId,
+          error: {
+            code: -32004,
+            message: `Request blocked by Port4 Risk Engine (score=${riskEval.score}).`
+          }
+        },
+        403
+      );
+    }
+
+    try {
+      const rulesRes = await c.env.DB.prepare(
+        "SELECT id, tenant_id, name, effect, priority, conditions_json, is_active FROM policy_rules WHERE tenant_id = ? AND is_active = 1 ORDER BY priority ASC"
+      )
+        .bind(tenant.id)
+        .all<PolicyRuleRecord>();
+      const activeRules = rulesRes.results ?? [];
+      const defaultDeny = c.env.POLICY_DEFAULT_DENY === "true";
+      if (activeRules.length > 0 || defaultDeny) {
+        const policyDecision = evaluateZeroTrustPolicy(
+          activeRules,
+          {
+            tenantId: tenant.id,
+            toolName: tool.name,
+            amountAtomic: tool.price_atomic,
+            network: effectiveReceipt.network,
+            agentId: agentIdHeader,
+            delegationDepth,
+            riskScore: riskEval.score,
+            isPostQuantumAuth: false,
+            tapVerified: Boolean(tapVerified),
+            isSimulatedPayment: effectiveReceipt.mode === "sandbox"
+          },
+          { defaultEffect: defaultDeny ? "deny" : "allow" }
+        );
+        if (!policyDecision.allowed) {
+          if (activeDelegationChainIds.length > 0) {
+            await refundD1DelegationChain(c.env.DB, activeDelegationChainIds, tool.price_atomic);
+          }
+          emitSecurityEvent({
+            event: "policy.denied",
+            severity: "high",
+            tenantId: tenant.id,
+            tenantSubdomain: tenant.subdomain,
+            actor: agentIdHeader ?? effectiveReceipt.payer,
+            reason: policyDecision.reason,
+            metadata: { tool: tool.name, ruleId: policyDecision.matchedRuleId }
+          });
+          return c.json(
+            {
+              jsonrpc: "2.0",
+              id: mcp.rpcId,
+              error: {
+                code: -32003,
+                message: `Zero-trust policy denied: ${policyDecision.reason}`
+              }
+            },
+            403
+          );
+        }
+      }
+    } catch {
+      // Allow tenants on pre-0012 local schemas where policy_rules table may not exist yet
+    }
+
     const colo = (c.req.raw.cf as { colo?: string } | undefined)?.colo ?? "LOCAL";
     const requestId = `req_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     const idempotencyKey = paymentFingerprint ?? effectiveReceipt.transaction;
@@ -415,7 +588,7 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
         authorizedAtomicBudget: tool.price_atomic,
         dispatchTool: async (subTool, subArgs, subcallIndex) =>
           dispatchUpstreamTool({
-            jwtSecret: c.env.JWT_SECRET,
+            env: c.env,
             tenant,
             tool: subTool,
             args: subArgs,
@@ -452,7 +625,7 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
     } else {
       try {
         upstreamResult = await dispatchUpstreamTool({
-          jwtSecret: c.env.JWT_SECRET,
+          env: c.env,
           tenant,
           tool,
           args: mcp.arguments,
@@ -495,6 +668,10 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
                 message: err instanceof Error ? err.message : "Upstream unavailable"
               })
             );
+          }
+          // Release pre-reserved delegation budget on transient upstream failure
+          if (activeDelegationChainIds.length > 0) {
+            await refundD1DelegationChain(c.env.DB, activeDelegationChainIds, tool.price_atomic);
           }
           // Transient 5xx / 429 / 408 / network timeout: clear in-flight lease age so caller can immediately retry upstream without re-settling
           if (paymentFingerprint && leaseToken) {
@@ -590,7 +767,7 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
       });
     }
 
-    // 2. Enqueue authoritative idempotent metering event (including Visa TAP agentId if present)
+    // 2. Enqueue authoritative idempotent metering event (delegation budget was already atomically reserved pre-execution)
     const meteringEvent: MeteringEvent = {
       id: txId,
       tenantId: tenant.id,

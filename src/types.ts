@@ -7,7 +7,11 @@ export type ToolSourceType = "rest" | "mcp" | "openapi" | "internal";
 export type UpstreamAuthType = "none" | "bearer" | "api_key_header";
 export type ApiKeyScope = "tenant:read" | "tenant:write" | "ledger:read" | "keys:write" | "admin:all";
 
-export interface AppBindings extends CloudflareBindings {
+export interface AppBindings
+  extends Omit<
+    CloudflareBindings,
+    "ENVIRONMENT" | "DEMO_AUTH_ENABLED" | "ADMIN_GITHUB_ID" | "TEMPO_MAINNET_RPC_URL" | "TEMPO_TESTNET_RPC_URL"
+  > {
   PORT4_TREASURY_WALLET?: string;
   PORT4_TREASURY_SOLANA_WALLET?: string;
   DEMO_PAYER_PRIVATE_KEY?: string;
@@ -27,6 +31,20 @@ export interface AppBindings extends CloudflareBindings {
   STRIPE_SECRET_KEY?: string;
   STRIPE_WEBHOOK_SECRET?: string;
   STRIPE_PRO_PRICE_ID?: string;
+  /** Set to "true" to reject legacy RSA/ECDSA/Ed25519 keys and enforce ML-DSA-only auth. */
+  POST_QUANTUM_ONLY?: string;
+  /** Deployment environment discriminator: "production" | "staging" | "development". */
+  ENVIRONMENT?: string;
+  /** Dedicated AES-256-GCM / HKDF master key independent of JWT_SECRET (min 32 chars). */
+  ENCRYPTION_MASTER_KEY?: string;
+  /** JSON key ring for versioned key rotation: {"activeKid":"k2","keys":{"k1":"...","k2":"..."}}. */
+  ENCRYPTION_KEY_RING_JSON?: string;
+  /** Set to "true" to reject legacy unencrypted plaintext secrets at rest. */
+  REJECT_PLAINTEXT_SECRETS?: string;
+  /** Set to "true" to enforce default-deny policy mode for tenants without a matching allow rule. */
+  POLICY_DEFAULT_DENY?: string;
+  /** Optional verified external destination address to forward inbound joronimo@port4.dev / info@port4.dev mail to. */
+  EMAIL_FORWARD_TO?: string;
 }
 
 export interface MeteringEvent {

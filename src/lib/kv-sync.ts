@@ -1,5 +1,5 @@
 import type { AppBindings, TenantRecord, TenantRoutingRecord, ToolRecord, UserPlan } from "../types";
-import { encryptSecretAtRest } from "./crypto";
+import { encryptSecretAtRest, isEncryptedSecretAtRest } from "./crypto";
 import { parsePayoutWalletsJson } from "./networks";
 
 const KV_PREFIX = "tenant:";
@@ -93,9 +93,9 @@ export async function loadTenantFromD1(
   let upstreamAuthSecret = tenant.upstream_auth_secret ?? null;
   if (
     upstreamAuthSecret &&
-    !upstreamAuthSecret.startsWith("enc:v1:") &&
+    !isEncryptedSecretAtRest(upstreamAuthSecret) &&
     env.JWT_SECRET &&
-    env.JWT_SECRET.length >= 16
+    env.JWT_SECRET.length >= 32
   ) {
     upstreamAuthSecret = await encryptSecretAtRest(upstreamAuthSecret, env.JWT_SECRET);
   }

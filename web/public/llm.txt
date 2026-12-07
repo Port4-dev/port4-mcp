@@ -13,7 +13,7 @@ Port4 turns REST APIs, OpenAPI 3.x specs, or upstream MCP servers into pay-per-c
 - OpenAPI Discovery (`x-payment-info`): `GET https://{tenant}.port4.dev/openapi.json` and `GET https://port4.dev/mcp/{tenant}/openapi.json`
 - CLI & STDIO Bridge: `npx -y port4-mcp` (`packages/port4-mcp`)
 - GitHub: https://github.com/Port4-dev
-- Contact: info@port4.dev
+- Contact: joronimo@port4.dev
 
 ## Protocol Summary
 - Transport: Stateless HTTP `POST` with JSON-RPC 2.0

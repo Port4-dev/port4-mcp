@@ -98,8 +98,9 @@ npx -y port4-mcp ledger --limit 50
 | `PORT4_MAX_SESSION_USD` | Max cumulative USD per session (default `2.00`) |
 | `PORT4_PRIVATE_KEY` | EVM private key for auto-signing (requires `@x402/evm` + `viem`) |
 | `PORT4_SOLANA_PRIVATE_KEY` | Optional Solana private key for auto-signing (requires `@x402/svm`) |
+| `PORT4_PQ_PRIVATE_KEY` | Optional post-quantum ML-DSA (44/65/87) PKCS#8 PEM key for x402 signing |
 | `PORT4_MPP_CREDENTIAL` | Optional Tempo OUSD MPP Base64URL credential (`Authorization: Payment`) |
-| `PORT4_TAP_PRIVATE_KEY` | Optional Ed25519 PEM key for Visa TAP RFC 9421 signing |
+| `PORT4_TAP_PRIVATE_KEY` | Optional ML-DSA (44/65/87) or Ed25519 PEM key for Visa TAP RFC 9421 signing |
 | `PORT4_TAP_KEY_ID` | Optional Visa TAP keyid / JKT paired with `PORT4_TAP_PRIVATE_KEY` |
 | `PORT4_API_KEY` | Scoped developer API key (`p4_live_...`) for control-plane commands |
 | `CF_ACCESS_CLIENT_ID` | Optional Cloudflare Access Service Token Client ID |

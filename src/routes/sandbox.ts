@@ -13,28 +13,34 @@ import {
   randomHex,
   sha256Hex
 } from "../lib/crypto";
+import { fetchLiveMarketQuote } from "../lib/market-data";
+import { resolveEdgeDns } from "../lib/dns-resolver";
+import { fetchFacilitatorVerify, resolveFacilitatorConfig } from "../lib/facilitator";
+import { getSupportedNetwork } from "../lib/networks";
 import { buildPaymentRequired, getSandboxSigningSecret } from "../middleware/x402-gate";
 import { resolveTenant } from "../lib/kv-sync";
 import { writeGatewayAnalytics } from "../lib/metering";
 import { requireAdmin } from "./auth";
 import { controlPlaneCsrfMiddleware } from "../middleware/security";
 
-const DEMO_PRICES: Record<string, { price: number; change24h: number; volume24h: string }> = {
-  "ETH-USD": { price: 3482.15, change24h: 2.84, volume24h: "$18.4B" },
-  "BTC-USD": { price: 96420.5, change24h: 1.92, volume24h: "$41.2B" },
-  "SOL-USD": { price: 214.8, change24h: 4.15, volume24h: "$6.9B" },
-  "USDC-USD": { price: 1.0, change24h: 0.0, volume24h: "$9.1B" }
-};
-
-export function executeInternalSandboxTool(
+/**
+ * Executes internal Port4 edge tools using real live upstream providers:
+ * - `ping`: genuine edge liveness & Cloudflare colo telemetry
+ * - `market_quote`: multi-provider live exchange/oracle quotes (Coinbase, Kraken, CoinGecko)
+ *   with freshness & discrepancy circuit breaker — NEVER returns fabricated fallback prices
+ * - `edge_dns_lookup`: live DNS-over-HTTPS (Cloudflare DoH + Google DoH failover) with DNSSEC status
+ */
+export async function executeInternalSandboxTool(
   toolName: string,
   args: Record<string, unknown>,
-  colo: string
-): Record<string, unknown> {
+  colo: string,
+  options?: { fetchImpl?: typeof fetch }
+): Promise<Record<string, unknown>> {
   const now = new Date().toISOString();
 
   if (toolName === "ping") {
     return {
+      ok: true,
       pong: true,
       message: typeof args.message === "string" ? args.message : "Port4 x402 edge ok",
       cloudflare_colo: colo,
@@ -43,39 +49,26 @@ export function executeInternalSandboxTool(
   }
 
   if (toolName === "market_quote") {
-    const rawSymbol = typeof args.symbol === "string" ? args.symbol.toUpperCase() : "ETH-USD";
-    const base = DEMO_PRICES[rawSymbol] ?? {
-      price: 100.0,
-      change24h: 0.42,
-      volume24h: "$120M"
-    };
-    return {
-      symbol: rawSymbol,
-      price_usd: base.price,
-      change_24h_pct: base.change24h,
-      volume_24h: base.volume24h,
-      source: "port4-edge-oracle",
-      cloudflare_colo: colo,
-      timestamp: now
-    };
+    const rawSymbol = typeof args.symbol === "string" ? args.symbol : "ETH-USD";
+    const quote = await fetchLiveMarketQuote(rawSymbol, {
+      colo,
+      fetchImpl: options?.fetchImpl
+    });
+    return quote as unknown as Record<string, unknown>;
   }
 
   if (toolName === "edge_dns_lookup") {
-    const domain = typeof args.domain === "string" ? args.domain.toLowerCase() : "port4.dev";
-    return {
-      domain,
-      records: [
-        { type: "A", value: "104.21.44.19", ttl: 300 },
-        { type: "AAAA", value: "2606:4700:3030::6815:2c13", ttl: 300 },
-        { type: "TXT", value: "v=port4; protocol=mcp-2026-07-28; x402=v2", ttl: 300 }
-      ],
-      proxied: true,
-      cloudflare_colo: colo,
-      timestamp: now
-    };
+    const domain = typeof args.domain === "string" ? args.domain : "port4.dev";
+    const dnsResult = await resolveEdgeDns(domain, {
+      types: args.types,
+      colo,
+      fetchImpl: options?.fetchImpl
+    });
+    return dnsResult as unknown as Record<string, unknown>;
   }
 
   return {
+    ok: true,
     tool: toolName,
     echo: args,
     cloudflare_colo: colo,
@@ -87,7 +80,7 @@ async function deriveDemoPayerAddress(privateKey: string | undefined): Promise<s
   if (!privateKey || privateKey.trim().length < 16) {
     return "0xA1B2c3D4e5F60718293a4b5C6d7E8f9012345678";
   }
-  // Never log or expose DEMO_PAYER_PRIVATE_KEY — derive a deterministic public address fingerprint
+  // Simulated demo fingerprint only — NOT an ECDSA secp256k1 address derivation
   const hash = await sha256Hex(`port4:demo-payer:${privateKey.trim()}`);
   return `0x${hash.slice(0, 40)}`;
 }
@@ -95,9 +88,13 @@ async function deriveDemoPayerAddress(privateKey: string | undefined): Promise<s
 export const sandboxRoutes = new Hono<AppEnv>();
 
 /**
- * 1-Click Live x402 Sandbox Runner (`POST /api/sandbox/run`):
- * Executes the complete 402 -> Sign USDC (Base Sepolia) -> 200 OK + BaseScan Tx Link
- * pipeline in a single click without exposing DEMO_PAYER_PRIVATE_KEY.
+ * Interactive Demonstration Runner (`POST /api/sandbox/run`):
+ * Demonstrates the HTTP 402 -> Signed Authorization -> 200 OK protocol flow using a
+ * clearly labelled SIMULATED off-chain HMAC payment receipt (no on-chain funds move)
+ * paired with LIVE edge tool execution (real market data / real DoH DNS).
+ *
+ * For real blockchain settlement verification, use `POST /api/sandbox/verify-settlement`
+ * or connect a real wallet against `POST /mcp/:tenant`.
  */
 sandboxRoutes.post("/run", async (c) => {
   const startedAt = Date.now();
@@ -168,7 +165,7 @@ sandboxRoutes.post("/run", async (c) => {
   const requirement = paymentRequired.accepts[0];
   const paymentRequiredHeader = encodeBase64Json(paymentRequired);
 
-  // Step 2: Sign Base Sepolia USDC authorization (uses DEMO_PAYER_PRIVATE_KEY if configured)
+  // Step 2: Simulated off-chain HMAC demonstration proof (NOT an on-chain wallet signature)
   const payer = await deriveDemoPayerAddress(c.env.DEMO_PAYER_PRIVATE_KEY);
   const nowSec = Math.floor(Date.now() / 1000);
   const nonce = `0x${randomHex(32)}`;
@@ -176,28 +173,10 @@ sandboxRoutes.post("/run", async (c) => {
   const mac = await hmacSha256Hex(getSandboxSigningSecret(c.env), canonical);
   const signature = `0x${mac}`;
 
-  const signaturePayload: X402PaymentSignaturePayload = {
-    x402Version: 2,
-    scheme: "exact",
-    network: requirement.network,
-    payload: {
-      mode: "port4-sandbox-demo",
-      signature,
-      authorization: {
-        from: payer,
-        to: requirement.payTo,
-        value: requirement.amount,
-        validAfter: String(nowSec - 10),
-        validBefore: String(nowSec + requirement.maxTimeoutSeconds),
-        nonce
-      }
-    }
-  };
-
-  // Step 3: Settle & execute demo tool
-  const txHash = `0x${await sha256Hex(`port4:base-sepolia:${canonical}:${signature}`)}`;
+  // Step 3: Execute LIVE edge tool & generate simulated off-chain demonstration receipt
+  const txHash = `0x${await sha256Hex(`port4:sandbox-sim:${canonical}:${signature}`)}`;
   const colo = (c.req.raw.cf as { colo?: string } | undefined)?.colo ?? "EDGE";
-  const toolOutput = executeInternalSandboxTool(tool.name, args, colo);
+  const toolOutput = await executeInternalSandboxTool(tool.name, args, colo);
   const latencyMs = Math.max(1, Date.now() - startedAt);
   const txId = `tx_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
   const occurredAt = new Date().toISOString();
@@ -275,6 +254,10 @@ sandboxRoutes.post("/run", async (c) => {
   return c.json({
     ok: true,
     simulated: true,
+    realSettlement: false,
+    paymentMode: "simulated_demo",
+    disclaimer:
+      "Simulated off-chain HMAC demonstration payment. No blockchain transaction occurred and no real funds moved. Tool output is fetched live.",
     tool: tool.name,
     network: requirement.network,
     amountUsd: `$${tool.price_usd}`,
@@ -290,6 +273,7 @@ sandboxRoutes.post("/run", async (c) => {
       decoded: paymentRequired
     },
     step2_signed: {
+      mode: "simulated_hmac_demo",
       scheme: "exact",
       network: requirement.network,
       payer,
@@ -299,9 +283,132 @@ sandboxRoutes.post("/run", async (c) => {
     },
     step3_200: {
       status: 200,
+      liveToolExecution: true,
       result: toolOutput
     }
   });
+});
+
+/**
+ * Production Payment Verification Flow (`POST /api/sandbox/verify-settlement`):
+ * Independently verifies a real wallet-signed x402 payment header against the configured
+ * blockchain facilitator `/verify` endpoint. Explicitly REJECTS simulated sandbox payloads.
+ */
+sandboxRoutes.post("/verify-settlement", async (c) => {
+  let body: {
+    paymentSignatureHeader?: string;
+    paymentRequiredHeader?: string;
+  };
+  try {
+    body = (await c.req.json()) as {
+      paymentSignatureHeader?: string;
+      paymentRequiredHeader?: string;
+    };
+  } catch {
+    return c.json({ ok: false, error: "invalid_json" }, 400);
+  }
+
+  if (!body.paymentSignatureHeader || !body.paymentRequiredHeader) {
+    return c.json(
+      {
+        ok: false,
+        error: "missing_payment_headers",
+        message: "Both paymentSignatureHeader and paymentRequiredHeader are required."
+      },
+      400
+    );
+  }
+
+  let signaturePayload: X402PaymentSignaturePayload;
+  let paymentRequired: X402PaymentRequired;
+  try {
+    signaturePayload = decodeBase64Json<X402PaymentSignaturePayload>(body.paymentSignatureHeader);
+    paymentRequired = decodeBase64Json<X402PaymentRequired>(body.paymentRequiredHeader);
+  } catch {
+    return c.json({ ok: false, error: "malformed_base64_payment_headers" }, 400);
+  }
+
+  if (signaturePayload.payload?.mode === "port4-sandbox-demo") {
+    return c.json(
+      {
+        ok: false,
+        realSettlement: false,
+        error: "simulated_payload_rejected",
+        message:
+          "Simulated HMAC sandbox payloads are rejected by production verification. Provide a real wallet-signed x402 authorization."
+      },
+      400
+    );
+  }
+
+  const requirement = paymentRequired.accepts?.find(
+    (a) => a.network === signaturePayload.network
+  );
+  if (!requirement) {
+    return c.json(
+      {
+        ok: false,
+        error: "network_not_in_accepts",
+        message: `Network '${signaturePayload.network}' is not in the 402 accepts[] requirements.`
+      },
+      400
+    );
+  }
+
+  const facilitator = resolveFacilitatorConfig(c.env, requirement.network);
+  if (!facilitator.baseUrl) {
+    return c.json(
+      {
+        ok: false,
+        error: "facilitator_not_configured",
+        message: `No live facilitator configured for network ${requirement.network}.`
+      },
+      503
+    );
+  }
+
+  try {
+    const verifyRes = await fetchFacilitatorVerify(facilitator, {
+      x402Version: 2,
+      paymentPayload: signaturePayload,
+      paymentRequirements: requirement
+    });
+
+    const netMeta = getSupportedNetwork(requirement.network);
+    const bodyJson = (await verifyRes.json().catch(() => ({}))) as {
+      isValid?: boolean;
+      valid?: boolean;
+      invalidReason?: string;
+      payer?: string;
+    };
+
+    const isValid = verifyRes.ok && (bodyJson.isValid === true || bodyJson.valid === true);
+    return c.json(
+      {
+        ok: isValid,
+        realSettlement: false,
+        verifiedByFacilitator: isValid,
+        simulated: false,
+        network: requirement.network,
+        networkName: netMeta?.label ?? requirement.network,
+        facilitatorUrl: facilitator.baseUrl,
+        payer: bodyJson.payer ?? signaturePayload.payload?.authorization?.from ?? null,
+        invalidReason: isValid ? null : (bodyJson.invalidReason ?? `facilitator_http_${verifyRes.status}`),
+        verifiedAt: new Date().toISOString()
+      },
+      isValid ? 200 : 402
+    );
+  } catch (err) {
+    return c.json(
+      {
+        ok: false,
+        simulated: false,
+        error: "facilitator_unreachable",
+        message: err instanceof Error ? err.message : "Facilitator verification failed."
+      },
+      502
+    );
+  }
 });
 
 sandboxRoutes.post("/sign", controlPlaneCsrfMiddleware, requireAdmin, async (c) => {
@@ -357,6 +464,7 @@ sandboxRoutes.post("/sign", controlPlaneCsrfMiddleware, requireAdmin, async (c) 
   };
 
   return c.json({
+    simulated: true,
     paymentSignatureHeader: encodeBase64Json(signaturePayload),
     decoded: signaturePayload
   });
