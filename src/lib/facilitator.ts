@@ -2,6 +2,7 @@ import type { AppBindings } from "../types";
 import { randomHex } from "./crypto";
 import { bytesToBase64Url, encodeBase64UrlJson } from "./mpp-tempo";
 import { getSupportedNetwork } from "./networks";
+import { fetchNoRedirects } from "./safe-fetch";
 
 export interface FacilitatorEndpointConfig {
   baseUrl: string;
@@ -318,11 +319,10 @@ export async function fetchFacilitatorVerify(
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const headers = await buildRequestHeaders(config, "POST", url);
-      const res = await fetch(url, {
+      const res = await fetchNoRedirects(url, {
         method: "POST",
         headers,
         body,
-        redirect: "error",
         signal: AbortSignal.timeout(8_000)
       });
       if ((res.status === 502 || res.status === 503 || res.status === 504) && attempt === 0) {
@@ -352,11 +352,10 @@ export async function fetchFacilitatorSettle(
 ): Promise<Response> {
   const url = `${config.baseUrl}/settle`;
   const headers = await buildRequestHeaders(config, "POST", url);
-  return fetch(url, {
+  return fetchNoRedirects(url, {
     method: "POST",
     headers,
     body: JSON.stringify(payload),
-    redirect: "error",
     signal: AbortSignal.timeout(10_000)
   });
 }

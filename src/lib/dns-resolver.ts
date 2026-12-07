@@ -9,6 +9,8 @@
  * - Zero hardcoded/fabricated DNS records
  */
 
+import { fetchNoRedirects } from "./safe-fetch";
+
 export type SupportedDnsRecordType = "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS" | "CAA";
 
 export const SUPPORTED_DNS_RECORD_TYPES: readonly SupportedDnsRecordType[] = [
@@ -154,15 +156,18 @@ async function queryDohEndpoint(
       : "https://dns.google/resolve";
   const url = `${baseUrl}?name=${encodeURIComponent(domain)}&type=${encodeURIComponent(recordType)}&do=1`;
 
-  const res = await fetchImpl(url, {
-    method: "GET",
-    headers: {
-      Accept: "application/dns-json",
-      "User-Agent": "Port4-EdgeDNS/1.0"
+  const res = await fetchNoRedirects(
+    url,
+    {
+      method: "GET",
+      headers: {
+        Accept: "application/dns-json",
+        "User-Agent": "Port4-EdgeDNS/1.0"
+      },
+      signal: AbortSignal.timeout(timeoutMs)
     },
-    redirect: "error",
-    signal: AbortSignal.timeout(timeoutMs)
-  });
+    fetchImpl
+  );
 
   if (!res.ok) {
     await res.body?.cancel().catch(() => {});

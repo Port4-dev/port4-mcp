@@ -4175,7 +4175,7 @@ registerTest(
   { pendingMilestone: "M2", pendingReason: "cloudflare-access.ts fetchJwks lacks redirect: error and bounded jwksCache" },
   async () => {
     const src = fs.readFileSync(path.join(ROOT, "src", "lib", "cloudflare-access.ts"), "utf8");
-    assert.match(src, /redirect:\s*["']error["']/);
+    assert.match(src, /fetchNoRedirects|redirect:\s*["'](?:error|manual)["']/);
     assert.match(src, /jwksCache\.size\s*>=|MAX_JWKS_CACHE/);
   }
 );

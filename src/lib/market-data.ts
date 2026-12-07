@@ -10,6 +10,8 @@
  * - Zero fabricated fallback prices: returns explicit errors on failure or unknown symbols
  */
 
+import { fetchNoRedirects } from "./safe-fetch";
+
 export interface ProviderQuote {
   provider: "coinbase" | "kraken" | "coingecko";
   priceUsd: number;
@@ -106,7 +108,7 @@ async function fetchCoinbaseQuote(
 ): Promise<{ quote?: ProviderQuote; failure?: ProviderFailure }> {
   const started = Date.now();
   try {
-    const res = await fetchImpl(
+    const res = await fetchNoRedirects(
       `https://api.exchange.coinbase.com/products/${encodeURIComponent(symbol)}/ticker`,
       {
         method: "GET",
@@ -114,9 +116,9 @@ async function fetchCoinbaseQuote(
           Accept: "application/json",
           "User-Agent": "Port4-MarketData/1.0"
         },
-        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs)
-      }
+      },
+      fetchImpl
     );
     const latencyMs = Math.max(1, Date.now() - started);
     if (!res.ok) {
@@ -184,7 +186,7 @@ async function fetchKrakenQuote(
   const krakenBase = KRAKEN_BASE_MAP[base] ?? base;
   const pair = `${krakenBase}${quote}`;
   try {
-    const res = await fetchImpl(
+    const res = await fetchNoRedirects(
       `https://api.kraken.com/0/public/Ticker?pair=${encodeURIComponent(pair)}`,
       {
         method: "GET",
@@ -192,9 +194,9 @@ async function fetchKrakenQuote(
           Accept: "application/json",
           "User-Agent": "Port4-MarketData/1.0"
         },
-        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs)
-      }
+      },
+      fetchImpl
     );
     const latencyMs = Math.max(1, Date.now() - started);
     if (!res.ok) {
@@ -282,7 +284,7 @@ async function fetchCoinGeckoQuote(
     };
   }
   try {
-    const res = await fetchImpl(
+    const res = await fetchNoRedirects(
       `https://api.coingecko.com/api/v3/simple/price?ids=${encodeURIComponent(id)}&vs_currencies=usd&include_24hr_change=true&include_24hr_vol=true&include_last_updated_at=true`,
       {
         method: "GET",
@@ -290,9 +292,9 @@ async function fetchCoinGeckoQuote(
           Accept: "application/json",
           "User-Agent": "Port4-MarketData/1.0"
         },
-        redirect: "error",
         signal: AbortSignal.timeout(timeoutMs)
-      }
+      },
+      fetchImpl
     );
     const latencyMs = Math.max(1, Date.now() - started);
     if (!res.ok) {

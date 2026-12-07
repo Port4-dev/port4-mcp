@@ -9,6 +9,7 @@
  */
 
 import { bytesToBase64Url } from "./mpp-tempo";
+import { fetchNoRedirects } from "./safe-fetch";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -580,11 +581,14 @@ async function readRegistry(
 ): Promise<ParsedListing> {
   let response: Response;
   try {
-    response = await fetchImpl(url, {
-      redirect: "error",
-      cache: "no-store",
-      signal: AbortSignal.timeout(5000)
-    });
+    response = await fetchNoRedirects(
+      url,
+      {
+        cache: "no-store",
+        signal: AbortSignal.timeout(5000)
+      },
+      fetchImpl
+    );
   } catch {
     return { unavailable: true, retryAfterSeconds: null };
   }

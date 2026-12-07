@@ -31,6 +31,7 @@ import {
 } from "../lib/codemode";
 import { validateToolArguments } from "../lib/schema-validator";
 import { dispatchTenantWebhook } from "../lib/webhooks";
+import { fetchNoRedirects } from "../lib/safe-fetch";
 
 export class UpstreamHttpError extends Error {
   readonly status: number;
@@ -237,9 +238,8 @@ async function dispatchUpstreamTool(params: {
     ...(httpMethod === "GET" || httpMethod === "DELETE" ? {} : { body: serializedBody })
   };
 
-  const upstreamRes = await fetch(targetUrl.toString(), {
+  const upstreamRes = await fetchNoRedirects(targetUrl.toString(), {
     ...fetchInit,
-    redirect: "error",
     signal: AbortSignal.timeout(15_000)
   });
   const contentType = upstreamRes.headers.get("content-type") ?? "";
