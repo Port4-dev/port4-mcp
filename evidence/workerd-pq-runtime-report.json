@@ -1,6 +1,6 @@
 {
   "schema": "port4.workerd-pq-runtime-evidence.v1",
-  "generatedAt": "2026-12-06T23:40:31.352Z",
+  "generatedAt": "2026-12-07T03:10:46.401Z",
   "ok": true,
   "runtime": "cloudflare-workerd",
   "pqRuntime": {
@@ -22,25 +22,25 @@
       "name": "ml-dsa-65-sign-verify-tamper",
       "supported": true,
       "passed": true,
-      "durationMs": 293
+      "durationMs": 922
     },
     {
       "name": "ml-dsa-87-sign-verify-tamper",
       "supported": true,
       "passed": true,
-      "durationMs": 136
+      "durationMs": 557
     },
     {
       "name": "hybrid-ed25519-ml-dsa-65-domain-and-tamper",
       "supported": true,
       "passed": true,
-      "durationMs": 43
+      "durationMs": 651
     },
     {
       "name": "hybrid-x25519-ml-kem-768-seal-open-aad",
       "supported": true,
       "passed": true,
-      "durationMs": 110
+      "durationMs": 478
     },
     {
       "name": "slh-dsa-fips-205",
@@ -50,5 +50,5 @@
       "error": "algorithm_unavailable_in_runtime"
     }
   ],
-  "executedAt": "2026-12-06T23:40:31.331Z"
+  "executedAt": "2026-12-07T03:10:46.350Z"
 }

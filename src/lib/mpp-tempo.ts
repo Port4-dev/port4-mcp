@@ -13,6 +13,7 @@ import type {
 } from "../types";
 import { usdToAtomicUsdc } from "./crypto";
 import { EVM_ADDRESS_RE, getNetworkTreasury, getSupportedNetwork } from "./networks";
+import { fetchNoRedirects } from "./safe-fetch";
 
 export const TEMPO_OUSD_ADDRESS = "0x20c0000000000000000000006a37da5c996874be";
 export const TEMPO_MAINNET_CHAIN_ID = 4217;
@@ -315,10 +316,9 @@ export async function verifyMppPaymentCredential(params: {
 
   let rpcRes: Response;
   try {
-    rpcRes = await fetch(parsedRpc.toString(), {
+    rpcRes = await fetchNoRedirects(parsedRpc.toString(), {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      redirect: "error",
       signal: AbortSignal.timeout(8_000),
       body: JSON.stringify({
         jsonrpc: "2.0",

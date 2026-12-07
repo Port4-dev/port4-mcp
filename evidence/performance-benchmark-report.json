@@ -1,6 +1,6 @@
 {
   "schema": "port4.performance-benchmark-evidence.v1",
-  "generatedAt": "2026-12-06T23:37:59.010Z",
+  "generatedAt": "2026-12-07T03:09:08.382Z",
   "environment": "local_node24_single_thread_baseline",
   "runtime": {
     "nodeVersion": "v24.21.0",
@@ -12,38 +12,38 @@
     {
       "name": "ML-DSA-65 sign+verify",
       "iterations": 40,
-      "totalMs": 245.78,
-      "opsPerSec": 162.7,
-      "p50Ms": 3.874,
-      "p95Ms": 8.959,
-      "p99Ms": 70.084
+      "totalMs": 214.59,
+      "opsPerSec": 186.4,
+      "p50Ms": 4.63,
+      "p95Ms": 12.382,
+      "p99Ms": 16.294
     },
     {
       "name": "Hybrid X25519+ML-KEM-768 seal+open",
       "iterations": 40,
-      "totalMs": 199.86,
-      "opsPerSec": 200.1,
-      "p50Ms": 4.054,
-      "p95Ms": 8.805,
-      "p99Ms": 20.533
+      "totalMs": 160.02,
+      "opsPerSec": 250,
+      "p50Ms": 2.812,
+      "p95Ms": 14.013,
+      "p99Ms": 17.064
     },
     {
       "name": "KMS v3 HKDF+AES-256-GCM encrypt+decrypt",
       "iterations": 300,
-      "totalMs": 594.86,
-      "opsPerSec": 504.3,
-      "p50Ms": 1.588,
-      "p95Ms": 4.021,
-      "p99Ms": 10.577
+      "totalMs": 348.1,
+      "opsPerSec": 861.8,
+      "p50Ms": 1.038,
+      "p95Ms": 1.858,
+      "p99Ms": 2.905
     },
     {
       "name": "Zero-Trust Policy + Risk Evaluation",
       "iterations": 2000,
-      "totalMs": 22.07,
-      "opsPerSec": 90638.8,
+      "totalMs": 20.33,
+      "opsPerSec": 98356,
       "p50Ms": 0.007,
-      "p95Ms": 0.015,
-      "p99Ms": 0.061
+      "p95Ms": 0.013,
+      "p99Ms": 0.048
     }
   ]
 }

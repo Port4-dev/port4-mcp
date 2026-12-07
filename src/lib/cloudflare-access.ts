@@ -6,6 +6,8 @@
  * or Access OIDC JWTs (`Authorization: Bearer <jwt>`).
  */
 
+import { fetchNoRedirects } from "./safe-fetch";
+
 const ML_DSA_ALGS = new Set(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const);
 type MlDsaAlg = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
 
@@ -86,9 +88,8 @@ async function fetchJwks(
     jwksCache.delete(teamDomain);
   }
   const url = `https://${teamDomain}/cdn-cgi/access/certs`;
-  const res = await fetch(url, {
+  const res = await fetchNoRedirects(url, {
     method: "GET",
-    redirect: "error",
     signal: AbortSignal.timeout(8_000)
   });
   if (!res.ok) {

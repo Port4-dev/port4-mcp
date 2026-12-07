@@ -18,6 +18,7 @@ import {
   usdToAtomicUsdc
 } from "../lib/crypto";
 import { normalizeAccessTeamDomain } from "../lib/cloudflare-access";
+import { fetchNoRedirects } from "../lib/safe-fetch";
 import { sendCardConnectedEmail } from "../lib/email";
 import { parseOpenApiSpecToTools, parseOpenApiTextOrObject } from "../lib/openapi-import";
 import {
@@ -819,9 +820,8 @@ apiRoutes.post("/tenants/:id/verify-upstream", requireScope("tenant:write"), asy
 
   try {
     const verifyUrl = `${tenant.upstream_base_url}/.well-known/port4-verification.txt`;
-    const res = await fetch(verifyUrl, {
+    const res = await fetchNoRedirects(verifyUrl, {
       method: "GET",
-      redirect: "error",
       signal: AbortSignal.timeout(8_000)
     });
     if (!res.ok) {
@@ -1268,9 +1268,8 @@ apiRoutes.post("/tenants/:id/import-openapi", requireScope("tenant:write"), asyn
       return c.json({ error: "invalid_spec_url", message: "OpenAPI spec URL must be a public HTTPS URL." }, 400);
     }
     try {
-      const res = await fetch(validatedUrl, {
+      const res = await fetchNoRedirects(validatedUrl, {
         method: "GET",
-        redirect: "error",
         headers: { Accept: "application/json" },
         signal: AbortSignal.timeout(10_000)
       });
@@ -1566,10 +1565,9 @@ apiRoutes.post("/tenants/:id/test-call", requireScope("tenant:write"), async (c)
   }
 
   try {
-    const res = await fetch(targetUrl.toString(), {
+    const res = await fetchNoRedirects(targetUrl.toString(), {
       method: httpMethod,
       headers,
-      redirect: "error",
       signal: AbortSignal.timeout(12_000),
       ...(httpMethod === "GET" || httpMethod === "DELETE" ? {} : { body: serializedBody })
     });
@@ -1690,11 +1688,10 @@ apiRoutes.post("/tenants/:id/sync-mcp", requireScope("tenant:write"), async (c) 
 
   const targetUrl = new URL(mcpPath, `${tenant.upstream_base_url}/`);
   try {
-    const res = await fetch(targetUrl.toString(), {
+    const res = await fetchNoRedirects(targetUrl.toString(), {
       method: "POST",
       headers: syncHeaders,
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      redirect: "error",
       signal: AbortSignal.timeout(10_000)
     });
     if (!res.ok) {

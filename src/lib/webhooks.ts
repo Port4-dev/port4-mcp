@@ -1,5 +1,6 @@
 import type { TenantRoutingRecord } from "../types";
 import { hmacSha256Hex, sha256Hex } from "./crypto";
+import { fetchNoRedirects } from "./safe-fetch";
 
 /**
  * Dispatches an asynchronous, HMAC-signed webhook event to a tenant's configured `webhook_url`.
@@ -39,11 +40,10 @@ export async function dispatchTenantWebhook(
   }
 
   try {
-    await fetch(url, {
+    await fetchNoRedirects(url, {
       method: "POST",
       headers,
       body,
-      redirect: "error",
       signal: AbortSignal.timeout(5_000)
     });
   } catch {
