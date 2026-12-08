@@ -61,13 +61,14 @@ const secEventsMod = await loadMod("security-events");
 const ledgerMod = await loadMod("financial-ledger");
 const emailMod = await loadMod("email");
 
-// Minimal in-memory atomic SQLite-like D1 adapter for testing atomic delegation pre-debit concurrency
+// Minimal in-memory atomic SQLite-like CAS D1 adapter for testing BigInt delegation pre-debit concurrency
 function createAtomicDelegationMockDb(maxSpendAtomic) {
   const row = {
     id: "del_race_1",
-    spent: 0,
-    max: Number(maxSpendAtomic),
-    status: "active"
+    spent_atomic: "0",
+    max_spend_atomic: String(maxSpendAtomic),
+    status: "active",
+    version: 1
   };
   return {
     getState: () => ({ ...row }),
@@ -75,21 +76,37 @@ function createAtomicDelegationMockDb(maxSpendAtomic) {
       return {
         bind(...args) {
           return {
+            async first() {
+              if (sql.includes("FROM agent_delegations WHERE id = ?")) {
+                return args[0] === row.id ? { ...row } : null;
+              }
+              return null;
+            },
             async run() {
-              if (sql.includes("spent_atomic = CAST(CAST(spent_atomic AS INTEGER) + ?")) {
-                const amt = args[0];
-                if (row.status === "active" && row.spent + amt <= row.max) {
-                  row.spent += amt;
-                  if (row.spent >= row.max) row.status = "exhausted";
+              if (sql.includes("UPDATE agent_delegations") && sql.includes("WHERE id = ? AND status = 'active' AND spent_atomic = ?")) {
+                const [nextSpent, nextStatus, id, expectedSpent, expectedVersion] = args;
+                if (
+                  id === row.id &&
+                  row.status === "active" &&
+                  row.spent_atomic === expectedSpent &&
+                  row.version === expectedVersion
+                ) {
+                  row.spent_atomic = nextSpent;
+                  row.status = nextStatus;
+                  row.version += 1;
                   return { meta: { changes: 1 } };
                 }
                 return { meta: { changes: 0 } };
               }
-              if (sql.includes("MAX(0, CAST(spent_atomic AS INTEGER) - ?)")) {
-                const amt = args[0];
-                row.spent = Math.max(0, row.spent - amt);
-                if (row.status === "exhausted" && row.spent < row.max) row.status = "active";
-                return { meta: { changes: 1 } };
+              if (sql.includes("UPDATE agent_delegations") && sql.includes("WHERE id = ? AND spent_atomic = ?")) {
+                const [nextSpent, nextStatus, id, expectedSpent, expectedVersion] = args;
+                if (id === row.id && row.spent_atomic === expectedSpent && row.version === expectedVersion) {
+                  row.spent_atomic = nextSpent;
+                  row.status = nextStatus;
+                  row.version += 1;
+                  return { meta: { changes: 1 } };
+                }
+                return { meta: { changes: 0 } };
               }
               return { meta: { changes: 0 } };
             }
@@ -133,13 +150,19 @@ await secTest(
     const denied = outcomes.filter((x) => !x).length;
     assert.equal(allowed, 5);
     assert.equal(denied, 5);
-    assert.equal(db.getState().spent, 5000000);
+    assert.equal(db.getState().spent_atomic, "5000000");
     assert.equal(db.getState().status, "exhausted");
 
     // Refund 1 failed upstream call -> re-opens $1 and returns status to active
     await agentMod.refundD1DelegationChain(db, ["del_race_1"], "1000000");
-    assert.equal(db.getState().spent, 4000000);
+    assert.equal(db.getState().spent_atomic, "4000000");
     assert.equal(db.getState().status, "active");
+
+    // BigInt precision > 2^53 safe integer (zero Number() overflow)
+    const hugeDb = createAtomicDelegationMockDb("18014398510481986");
+    const hugeOk = await agentMod.debitD1DelegationChain(hugeDb, ["del_race_1"], "9007199254740993");
+    assert.equal(hugeOk, true);
+    assert.equal(hugeDb.getState().spent_atomic, "9007199254740993");
   }
 );
 

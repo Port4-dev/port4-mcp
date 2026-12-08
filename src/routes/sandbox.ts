@@ -9,6 +9,7 @@ import type { RateLimitConsumeResult } from "../durable-objects";
 import {
   decodeBase64Json,
   encodeBase64Json,
+  formatAtomicUsdc,
   hmacSha256Hex,
   randomHex,
   sha256Hex
@@ -205,49 +206,70 @@ sandboxRoutes.post("/run", async (c) => {
     c.executionCtx.waitUntil(c.env.METERING_EVENTS.send(meteringEvent));
   } else {
     c.executionCtx.waitUntil(
-      c.env.DB.batch([
-        c.env.DB.prepare(
-          `INSERT INTO transactions
-           (id, tenant_id, tool_name, payer_wallet, amount_atomic, amount_usd, network, tx_hash, status, latency_ms, is_platform_fee, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sandbox_settled', ?, ?, ?)`
-        ).bind(
-          txId,
-          tenant.id,
-          tool.name,
-          payer,
-          tool.price_atomic,
-          tool.price_usd,
-          requirement.network,
-          txHash,
-          latencyMs,
-          isPlatformFee ? 1 : 0,
-          occurredAt
-        ),
-        c.env.DB.prepare(
-          `INSERT INTO usage_rollups
-           (tenant_id, tool_name, network, hour_start, call_count, gross_usd, gross_atomic, total_latency_ms, sandbox_call_count, platform_fee_call_count)
-           VALUES (?, ?, ?, ?, 1, ?, ?, ?, 1, ?)
-           ON CONFLICT(tenant_id, tool_name, network, hour_start) DO UPDATE SET
-             call_count = call_count + 1,
-             gross_usd = gross_usd + excluded.gross_usd,
-             gross_atomic = gross_atomic + excluded.gross_atomic,
-             total_latency_ms = total_latency_ms + excluded.total_latency_ms,
-             sandbox_call_count = sandbox_call_count + 1,
-             platform_fee_call_count = platform_fee_call_count + excluded.platform_fee_call_count`
-        ).bind(
-          tenant.id,
-          tool.name,
-          requirement.network,
-          hourBucket,
-          Number(tool.price_usd),
-          Number(tool.price_atomic),
-          latencyMs,
-          isPlatformFee ? 1 : 0
-        ),
-        c.env.DB.prepare(
-          "UPDATE tenants SET call_count = call_count + 1, settled_call_sequence = COALESCE(settled_call_sequence, 0) + 1 WHERE id = ?"
-        ).bind(tenant.id)
-      ])
+      (async () => {
+        const existingRollup = await c.env.DB.prepare(
+          `SELECT gross_atomic_text, CAST(gross_atomic AS TEXT) AS gross_atomic
+           FROM usage_rollups
+           WHERE tenant_id = ? AND tool_name = ? AND network = ? AND hour_start = ? LIMIT 1`
+        )
+          .bind(tenant.id, tool.name, requirement.network, hourBucket)
+          .first<{ gross_atomic_text: string | null; gross_atomic: string | null }>()
+          .catch(() => null);
+        const prevStr = existingRollup?.gross_atomic_text ?? existingRollup?.gross_atomic ?? "0";
+        const prevAtomic = /^\d+$/.test(prevStr) ? BigInt(prevStr) : 0n;
+        const deltaAtomic = /^\d+$/.test(tool.price_atomic) ? BigInt(tool.price_atomic) : 0n;
+        const nextAtomic = prevAtomic + deltaAtomic;
+        const nextAtomicText = nextAtomic.toString();
+        const deltaBounded =
+          deltaAtomic <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(deltaAtomic) : 0;
+        const nextUsdNum = Number(formatAtomicUsdc(nextAtomic, 6));
+
+        await c.env.DB.batch([
+          c.env.DB.prepare(
+            `INSERT INTO transactions
+             (id, tenant_id, tool_name, payer_wallet, amount_atomic, amount_usd, network, tx_hash, status, latency_ms, is_platform_fee, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'sandbox_settled', ?, ?, ?)`
+          ).bind(
+            txId,
+            tenant.id,
+            tool.name,
+            payer,
+            tool.price_atomic,
+            tool.price_usd,
+            requirement.network,
+            txHash,
+            latencyMs,
+            isPlatformFee ? 1 : 0,
+            occurredAt
+          ),
+          c.env.DB.prepare(
+            `INSERT INTO usage_rollups
+             (tenant_id, tool_name, network, hour_start, call_count, gross_usd, gross_atomic, gross_atomic_text, total_latency_ms, sandbox_call_count, platform_fee_call_count)
+             VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, 1, ?)
+             ON CONFLICT(tenant_id, tool_name, network, hour_start) DO UPDATE SET
+               call_count = call_count + 1,
+               gross_usd = excluded.gross_usd,
+               gross_atomic = gross_atomic + excluded.gross_atomic,
+               gross_atomic_text = excluded.gross_atomic_text,
+               total_latency_ms = total_latency_ms + excluded.total_latency_ms,
+               sandbox_call_count = sandbox_call_count + 1,
+               platform_fee_call_count = platform_fee_call_count + excluded.platform_fee_call_count`
+          ).bind(
+            tenant.id,
+            tool.name,
+            requirement.network,
+            hourBucket,
+            nextUsdNum,
+            deltaBounded,
+            nextAtomicText,
+            latencyMs,
+            isPlatformFee ? 1 : 0
+          ),
+          c.env.DB.prepare(
+            "UPDATE tenants SET call_count = call_count + 1, settled_call_sequence = COALESCE(settled_call_sequence, 0) + 1 WHERE id = ?"
+          ).bind(tenant.id)
+        ]);
+      })()
     );
   }
 

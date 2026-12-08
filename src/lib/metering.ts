@@ -1,4 +1,6 @@
 import type { AppBindings, MeteringEvent } from "../types";
+import { formatAtomicUsdc } from "./crypto";
+import { appendFinancialLedgerEvent } from "./financial-ledger";
 
 export function writeGatewayAnalytics(env: AppBindings, event: MeteringEvent): void {
   if (!env.GATEWAY_ANALYTICS) return;
@@ -19,9 +21,10 @@ function hourStart(iso: string): string {
  * Authoritative & Idempotent Queue Consumer for Financial Metering:
  * 1. Deduplicates events against `processed_metering_events` so Queue retries never inflate revenue.
  * 2. Inserts immutable settlement records into `transactions` (`INSERT OR IGNORE`).
- * 3. Aggregates integer atomic units (`gross_atomic`) + USD into `usage_rollups`.
+ * 3. Aggregates exact BigInt atomic units (`gross_atomic_text` + `gross_atomic`) into `usage_rollups` (zero float math).
  * 4. Updates `tenants.call_count` and `tenants.settled_call_sequence` atomically.
- * 5. Archives raw NDJSON batch to R2 (`LEDGER_ARCHIVE`) if bound.
+ * 5. Appends idempotent hash-chained events to `financial_ledger_events`.
+ * 6. Archives raw NDJSON batch to R2 (`LEDGER_ARCHIVE`) if bound.
  */
 export async function consumeMeteringEvents(
   batch: MessageBatch<unknown>,
@@ -104,7 +107,6 @@ export async function consumeMeteringEvents(
         hour: string;
         callCount: number;
         grossAtomic: bigint;
-        grossUsd: number;
         totalLatencyMs: number;
         sandboxCalls: number;
         platformFeeCalls: number;
@@ -122,14 +124,12 @@ export async function consumeMeteringEvents(
         hour,
         callCount: 0,
         grossAtomic: 0n,
-        grossUsd: 0,
         totalLatencyMs: 0,
         sandboxCalls: 0,
         platformFeeCalls: 0
       };
       current.callCount += 1;
       current.grossAtomic += BigInt(valid.amountAtomic);
-      current.grossUsd += Number(valid.amountUsd);
       current.totalLatencyMs += Math.max(0, Math.floor(valid.latencyMs));
       current.sandboxCalls += valid.status === "sandbox_settled" ? 1 : 0;
       current.platformFeeCalls += valid.isPlatformFee ? 1 : 0;
@@ -138,7 +138,7 @@ export async function consumeMeteringEvents(
       tenantIncrements.set(valid.tenantId, (tenantIncrements.get(valid.tenantId) ?? 0) + 1);
     }
 
-    // 2. Optional immutable NDJSON archive in R2
+    // 2. Optional NDJSON archive in R2
     if (env.LEDGER_ARCHIVE) {
       const now = new Date();
       const prefix = `ledger/${now.getUTCFullYear()}/${String(now.getUTCMonth() + 1).padStart(2, "0")}/${String(now.getUTCDate()).padStart(2, "0")}/${String(now.getUTCHours()).padStart(2, "0")}`;
@@ -149,24 +149,55 @@ export async function consumeMeteringEvents(
       });
     }
 
+    // Read existing rollup exact totals so BigInt addition is lossless (zero SQLite float or int64 overflow)
+    const rollupMerged = await Promise.all(
+      [...rollups.values()].map(async (rollup) => {
+        const existingRow = await env.DB.prepare(
+          `SELECT gross_atomic_text, CAST(gross_atomic AS TEXT) AS gross_atomic
+           FROM usage_rollups
+           WHERE tenant_id = ? AND tool_name = ? AND network = ? AND hour_start = ?
+           LIMIT 1`
+        )
+          .bind(rollup.tenantId, rollup.toolName, rollup.network, rollup.hour)
+          .first<{ gross_atomic_text: string | null; gross_atomic: string | null }>();
+        const prevStr = existingRow?.gross_atomic_text ?? existingRow?.gross_atomic ?? "0";
+        const prevBig = /^\d+$/.test(prevStr) ? BigInt(prevStr) : 0n;
+        const nextBig = prevBig + rollup.grossAtomic;
+        const deltaStr = rollup.grossAtomic.toString();
+        const deltaBounded =
+          rollup.grossAtomic <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(rollup.grossAtomic) : 0;
+        const nextUsd = formatAtomicUsdc(nextBig, 6);
+        return {
+          ...rollup,
+          deltaStr,
+          deltaBounded,
+          nextAtomicText: nextBig.toString(),
+          nextUsdNum: Number(nextUsd)
+        };
+      })
+    );
+
     // 3. Atomic D1 batch: processed_metering_events + transactions + usage_rollups + tenant counters
     const statements: D1PreparedStatement[] = [
-      ...freshEvents.map((ev) =>
-        env.DB.prepare(
+      ...freshEvents.map((ev) => {
+        const amtBig = BigInt(ev.amountAtomic);
+        const bounded = amtBig <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(amtBig) : 0;
+        return env.DB.prepare(
           `INSERT OR IGNORE INTO processed_metering_events
-           (event_id, tenant_id, tool_name, tx_hash, amount_atomic, is_platform_fee, status, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+           (event_id, tenant_id, tool_name, tx_hash, amount_atomic, amount_atomic_text, is_platform_fee, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         ).bind(
           ev.id,
           ev.tenantId,
           ev.toolName,
           ev.txHash,
-          Number(ev.amountAtomic),
+          bounded,
+          ev.amountAtomic,
           ev.isPlatformFee ? 1 : 0,
           ev.status,
           ev.occurredAt
-        )
-      ),
+        );
+      }),
       ...freshEvents.map((ev) =>
         env.DB.prepare(
           `INSERT OR IGNORE INTO transactions
@@ -178,7 +209,7 @@ export async function consumeMeteringEvents(
           ev.toolName,
           ev.payerWallet,
           ev.amountAtomic,
-          ev.amountUsd,
+          formatAtomicUsdc(ev.amountAtomic, 6),
           ev.network,
           ev.txHash,
           ev.status,
@@ -190,15 +221,16 @@ export async function consumeMeteringEvents(
           ev.occurredAt
         )
       ),
-      ...[...rollups.values()].map((rollup) =>
+      ...rollupMerged.map((rollup) =>
         env.DB.prepare(
           `INSERT INTO usage_rollups
-           (tenant_id, tool_name, network, hour_start, call_count, gross_usd, gross_atomic, total_latency_ms, sandbox_call_count, platform_fee_call_count)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           (tenant_id, tool_name, network, hour_start, call_count, gross_usd, gross_atomic, gross_atomic_text, total_latency_ms, sandbox_call_count, platform_fee_call_count)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(tenant_id, tool_name, network, hour_start) DO UPDATE SET
              call_count = call_count + excluded.call_count,
-             gross_usd = gross_usd + excluded.gross_usd,
+             gross_usd = excluded.gross_usd,
              gross_atomic = gross_atomic + excluded.gross_atomic,
+             gross_atomic_text = excluded.gross_atomic_text,
              total_latency_ms = total_latency_ms + excluded.total_latency_ms,
              sandbox_call_count = sandbox_call_count + excluded.sandbox_call_count,
              platform_fee_call_count = platform_fee_call_count + excluded.platform_fee_call_count`
@@ -208,8 +240,9 @@ export async function consumeMeteringEvents(
           rollup.network,
           rollup.hour,
           rollup.callCount,
-          rollup.grossUsd,
-          Number(rollup.grossAtomic),
+          rollup.nextUsdNum,
+          rollup.deltaBounded,
+          rollup.nextAtomicText,
           rollup.totalLatencyMs,
           rollup.sandboxCalls,
           rollup.platformFeeCalls
@@ -224,6 +257,35 @@ export async function consumeMeteringEvents(
 
     if (statements.length > 0) {
       await env.DB.batch(statements);
+    }
+
+    // 4. Append idempotent hash-chained entries to `financial_ledger_events`
+    const signingSecret = env.JWT_SECRET;
+    if (signingSecret && signingSecret.length >= 32) {
+      for (const ev of freshEvents) {
+        const isReal = ev.status === "settled";
+        await appendFinancialLedgerEvent(env.DB, signingSecret, {
+          transactionId: ev.id,
+          tenantId: ev.tenantId,
+          eventType: isReal ? "settlement_finalized" : "sandbox_simulated",
+          direction: "credit",
+          amountAtomic: ev.amountAtomic,
+          currency: ev.network === "eip155:4217" || ev.network === "eip155:42431" ? "OUSD" : "USDC",
+          asset: ev.network === "eip155:4217" || ev.network === "eip155:42431" ? "OUSD" : "USDC",
+          network: ev.network,
+          txHash: ev.txHash,
+          providerReference: ev.txHash,
+          realSettlement: isReal,
+          finality: isReal ? "finalized" : "simulated",
+          lifecycleState: "settled",
+          idempotencyKey: `metering:${ev.id}`,
+          metadata: {
+            toolName: ev.toolName,
+            isPlatformFee: ev.isPlatformFee,
+            tapAgentId: ev.tapAgentId ?? null
+          }
+        });
+      }
     }
 
     for (const message of batch.messages) message.ack();

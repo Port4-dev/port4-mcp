@@ -6,6 +6,7 @@ import { resolveEmailFrom, sendTransactionalEmail } from "../lib/email";
 import { buildHealthReport } from "../lib/health";
 import { formatAtomicUsdc } from "../lib/crypto";
 import { getSupportedNetwork } from "../lib/networks";
+import { sumAtomicStrings } from "../lib/money";
 
 export const adminRoutes = new Hono<AppEnv>();
 
@@ -32,28 +33,39 @@ adminRoutes.get("/stats", async (c) => {
       featured_tenants: number | null;
     }>(),
     c.env.DB.prepare(
-      `SELECT COUNT(*) AS total_transactions,
-              SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS verified_settled_transactions,
-              SUM(CASE WHEN status = 'sandbox_settled' THEN 1 ELSE 0 END) AS simulated_sandbox_transactions,
-              COALESCE(SUM(CAST(amount_atomic AS INTEGER)), 0) AS gross_atomic_volume,
-              COALESCE(SUM(CASE WHEN status = 'settled' THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS verified_atomic_volume,
-              COALESCE(SUM(CASE WHEN is_platform_fee = 1 THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS net_platform_atomic,
-              COALESCE(SUM(CASE WHEN is_platform_fee = 1 THEN 1 ELSE 0 END), 0) AS platform_fee_calls
-       FROM transactions`
-    ).first<{
-      total_transactions: number;
-      verified_settled_transactions: number | null;
-      simulated_sandbox_transactions: number | null;
-      gross_atomic_volume: number;
-      verified_atomic_volume: number;
-      net_platform_atomic: number;
-      platform_fee_calls: number;
+      `SELECT id, status, amount_atomic, is_platform_fee FROM transactions`
+    ).all<{
+      id: string;
+      status: string;
+      amount_atomic: string;
+      is_platform_fee: number;
     }>()
   ]);
 
-  const grossAtomic = BigInt(txRow?.gross_atomic_volume ?? 0);
-  const netAtomic = BigInt(txRow?.net_platform_atomic ?? 0);
-  const verifiedAtomic = BigInt(txRow?.verified_atomic_volume ?? 0);
+  const txRows = txRow.results ?? [];
+  let verifiedSettled = 0;
+  let simulatedSandbox = 0;
+  let platformFeeCalls = 0;
+  const grossList: string[] = [];
+  const verifiedList: string[] = [];
+  const netList: string[] = [];
+  for (const r of txRows) {
+    const amtStr = /^\d+$/.test(String(r.amount_atomic || "")) ? String(r.amount_atomic) : "0";
+    grossList.push(amtStr);
+    if (r.status === "settled") {
+      verifiedSettled++;
+      verifiedList.push(amtStr);
+    } else if (r.status === "sandbox_settled") {
+      simulatedSandbox++;
+    }
+    if (r.is_platform_fee === 1) {
+      platformFeeCalls++;
+      netList.push(amtStr);
+    }
+  }
+  const grossAtomic = sumAtomicStrings(grossList);
+  const netAtomic = sumAtomicStrings(netList);
+  const verifiedAtomic = sumAtomicStrings(verifiedList);
 
   const health = await buildHealthReport(c.env);
 
@@ -63,13 +75,13 @@ adminRoutes.get("/stats", async (c) => {
     active_tenants: tenantsRow?.active_tenants ?? 0,
     suspended_tenants: tenantsRow?.suspended_tenants ?? 0,
     featured_tenants: tenantsRow?.featured_tenants ?? 0,
-    total_transactions: txRow?.total_transactions ?? 0,
-    verified_settled_transactions: txRow?.verified_settled_transactions ?? 0,
-    simulated_sandbox_transactions: txRow?.simulated_sandbox_transactions ?? 0,
+    total_transactions: txRows.length,
+    verified_settled_transactions: verifiedSettled,
+    simulated_sandbox_transactions: simulatedSandbox,
     gross_usdc_volume: formatAtomicUsdc(grossAtomic, 4),
     verified_usdc_volume: formatAtomicUsdc(verifiedAtomic, 4),
     net_platform_revenue: formatAtomicUsdc(netAtomic, 4),
-    platform_fee_calls: txRow?.platform_fee_calls ?? 0,
+    platform_fee_calls: platformFeeCalls,
     capabilities: health.capabilities,
     postQuantumPolicy: health.postQuantumPolicy,
     postQuantumRuntime: health.postQuantumRuntime
@@ -83,41 +95,55 @@ adminRoutes.get("/tenants", async (c) => {
   const q = (c.req.query("q") ?? "").trim().toLowerCase();
   const statusFilter = (c.req.query("status") ?? "").trim().toLowerCase();
 
-  const res = await c.env.DB.prepare(
-    `SELECT t.id, t.subdomain AS slug, t.name, t.upstream_base_url, t.payout_wallet,
-            t.network, t.status, t.is_featured, t.call_count, t.created_at,
-            u.id AS owner_id, u.login AS owner_login, COALESCE(u.plan, 'free') AS owner_plan,
-            COUNT(tx.id) AS total_calls,
-            COALESCE(SUM(CAST(tx.amount_atomic AS INTEGER)), 0) AS total_revenue_atomic
-     FROM tenants t
-     LEFT JOIN users u ON u.id = t.user_id
-     LEFT JOIN transactions tx ON tx.tenant_id = t.id
-     WHERE t.deleted_at IS NULL AND t.status != 'archived'
-     GROUP BY t.id
-     ORDER BY t.created_at DESC`
-  ).all<{
-    id: string;
-    slug: string;
-    name: string;
-    upstream_base_url: string;
-    payout_wallet: string;
-    network: string;
-    status: TenantStatus;
-    is_featured: number;
-    call_count: number;
-    created_at: string;
-    owner_id: string;
-    owner_login: string;
-    owner_plan: UserPlan;
-    total_calls: number;
-    total_revenue_atomic: number;
-  }>();
+  const [res, txRes] = await Promise.all([
+    c.env.DB.prepare(
+      `SELECT t.id, t.subdomain AS slug, t.name, t.upstream_base_url, t.payout_wallet,
+              t.network, t.status, t.is_featured, t.call_count, t.created_at,
+              u.id AS owner_id, u.login AS owner_login, COALESCE(u.plan, 'free') AS owner_plan
+       FROM tenants t
+       LEFT JOIN users u ON u.id = t.user_id
+       WHERE t.deleted_at IS NULL AND t.status != 'archived'
+       ORDER BY t.created_at DESC`
+    ).all<{
+      id: string;
+      slug: string;
+      name: string;
+      upstream_base_url: string;
+      payout_wallet: string;
+      network: string;
+      status: TenantStatus;
+      is_featured: number;
+      call_count: number;
+      created_at: string;
+      owner_id: string;
+      owner_login: string;
+      owner_plan: UserPlan;
+    }>(),
+    c.env.DB.prepare("SELECT tenant_id, amount_atomic FROM transactions").all<{
+      tenant_id: string;
+      amount_atomic: string;
+    }>()
+  ]);
 
-  let tenants = (res.results ?? []).map((row) => ({
-    ...row,
-    total_calls: Math.max(Number(row.call_count ?? 0), Number(row.total_calls ?? 0)),
-    total_revenue_usd: (Number(row.total_revenue_atomic ?? 0) / 1_000_000).toFixed(4)
-  }));
+  const txAggByTenant = new Map<string, { count: number; atomic: bigint }>();
+  for (const tx of txRes.results ?? []) {
+    const prev = txAggByTenant.get(tx.tenant_id) ?? { count: 0, atomic: 0n };
+    prev.count += 1;
+    if (/^\d+$/.test(String(tx.amount_atomic || ""))) {
+      prev.atomic += BigInt(tx.amount_atomic);
+    }
+    txAggByTenant.set(tx.tenant_id, prev);
+  }
+
+  let tenants = (res.results ?? []).map((row) => {
+    const agg = txAggByTenant.get(row.id) ?? { count: 0, atomic: 0n };
+    return {
+      ...row,
+      total_calls: Math.max(Number(row.call_count ?? 0), agg.count),
+      total_revenue_atomic: agg.atomic.toString(),
+      total_revenue_usd: formatAtomicUsdc(agg.atomic, 4)
+    };
+  });
 
   if (q) {
     tenants = tenants.filter(
@@ -243,31 +269,46 @@ adminRoutes.get("/users", async (c) => {
 adminRoutes.get("/traffic", async (c) => {
   const res = await c.env.DB.prepare(
     `SELECT strftime('%Y-%m-%d %H:00', created_at) AS hour_utc,
-            COUNT(*) AS total_calls,
-            SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS verified_calls,
-            SUM(CASE WHEN status = 'sandbox_settled' THEN 1 ELSE 0 END) AS sandbox_calls,
-            COALESCE(SUM(CAST(amount_atomic AS INTEGER)), 0) AS volume_atomic,
-            COALESCE(ROUND(AVG(latency_ms)), 0) AS avg_latency_ms
+            status,
+            amount_atomic,
+            latency_ms
      FROM transactions
-     GROUP BY hour_utc
-     ORDER BY hour_utc DESC
-     LIMIT 48`
+     ORDER BY created_at DESC
+     LIMIT 5000`
   ).all<{
     hour_utc: string;
-    total_calls: number;
-    verified_calls: number;
-    sandbox_calls: number;
-    volume_atomic: number;
-    avg_latency_ms: number;
+    status: string;
+    amount_atomic: string;
+    latency_ms: number;
   }>();
 
-  const hours = (res.results ?? []).map((row) => ({
-    hour_utc: row.hour_utc,
-    total_calls: Number(row.total_calls ?? 0),
-    verified_calls: Number(row.verified_calls ?? 0),
-    sandbox_calls: Number(row.sandbox_calls ?? 0),
-    volume_usd: (Number(row.volume_atomic ?? 0) / 1_000_000).toFixed(4),
-    avg_latency_ms: Number(row.avg_latency_ms ?? 0)
+  const buckets = new Map<
+    string,
+    { total: number; verified: number; sandbox: number; volume: bigint; latencySum: number }
+  >();
+  for (const row of res.results ?? []) {
+    const b = buckets.get(row.hour_utc) ?? {
+      total: 0,
+      verified: 0,
+      sandbox: 0,
+      volume: 0n,
+      latencySum: 0
+    };
+    b.total += 1;
+    if (row.status === "settled") b.verified += 1;
+    else if (row.status === "sandbox_settled") b.sandbox += 1;
+    if (/^\d+$/.test(String(row.amount_atomic || ""))) b.volume += BigInt(row.amount_atomic);
+    b.latencySum += Number(row.latency_ms ?? 0);
+    buckets.set(row.hour_utc, b);
+  }
+
+  const hours = [...buckets.entries()].slice(0, 48).map(([hour_utc, b]) => ({
+    hour_utc,
+    total_calls: b.total,
+    verified_calls: b.verified,
+    sandbox_calls: b.sandbox,
+    volume_usd: formatAtomicUsdc(b.volume, 4),
+    avg_latency_ms: b.total > 0 ? Math.round(b.latencySum / b.total) : 0
   }));
 
   return c.json({ hours });
