@@ -15,10 +15,14 @@ import {
   sha256Hex
 } from "../lib/crypto";
 import {
+  type AgentIdentityRecord,
   debitD1DelegationChain,
+  isToolAllowed,
+  parseAllowedTools,
   refundD1DelegationChain,
   verifyD1DelegationForCall
 } from "../lib/agent-identity";
+import { verifyMlDsa, verifyEd25519, isMlDsaAlgorithm, type MlDsaAlgorithm } from "../lib/post-quantum";
 import { evaluateZeroTrustPolicy, type PolicyRuleRecord } from "../lib/policy-engine";
 import { evaluateAgentRisk } from "../lib/risk-engine";
 import { emitSecurityEvent } from "../lib/security-events";
@@ -273,6 +277,360 @@ async function dispatchUpstreamTool(params: {
   };
 }
 
+interface BoundaryCheckOutcome {
+  ok: true;
+  riskScore: number;
+  isPostQuantumAuth: boolean;
+}
+
+interface BoundaryCheckFailure {
+  ok: false;
+  httpStatus: 403 | 404 | 503;
+  rpcCode: number;
+  message: string;
+}
+
+async function verifyStandaloneAgentIdentity(params: {
+  db: D1Database;
+  tenantId: string;
+  agentId: string;
+  toolName: string;
+  amountAtomic: string;
+  signatureHeader?: string;
+  timestampHeader?: string;
+  nonceHeader?: string;
+  requestUrl: string;
+}): Promise<
+  | { ok: true; agent: AgentIdentityRecord; verifiedPqSig: boolean }
+  | { ok: false; status: 403; reason: string }
+> {
+  const agent = await params.db
+    .prepare("SELECT * FROM agent_identities WHERE id = ? AND tenant_id = ? LIMIT 1")
+    .bind(params.agentId, params.tenantId)
+    .first<AgentIdentityRecord>();
+
+  if (!agent) {
+    return { ok: false, status: 403, reason: "agent_not_found" };
+  }
+  if (agent.status !== "active") {
+    return { ok: false, status: 403, reason: `agent_status_${agent.status}` };
+  }
+  const expiresAt = (agent as AgentIdentityRecord & { expires_at?: string | null }).expires_at;
+  if (expiresAt) {
+    const expMs = Date.parse(expiresAt);
+    if (!Number.isFinite(expMs) || expMs <= Date.now()) {
+      return { ok: false, status: 403, reason: "agent_expired" };
+    }
+  }
+  const allowedTools = parseAllowedTools(agent.allowed_tools_json);
+  if (!isToolAllowed(allowedTools, params.toolName)) {
+    return { ok: false, status: 403, reason: "agent_tool_not_permitted" };
+  }
+  const amt = BigInt(/^\d+$/.test(params.amountAtomic) ? params.amountAtomic : "0");
+  if (amt > BigInt(agent.max_per_call_atomic || "0")) {
+    return { ok: false, status: 403, reason: "agent_per_call_limit_exceeded" };
+  }
+
+  let verifiedPqSig = false;
+  if (params.signatureHeader) {
+    const ts = Number(params.timestampHeader ?? "NaN");
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!Number.isSafeInteger(ts) || Math.abs(nowSec - ts) > 300 || !params.nonceHeader) {
+      return { ok: false, status: 403, reason: "agent_signature_timestamp_or_nonce_invalid" };
+    }
+    const canonical = `port4:agent-req:v1:${params.tenantId}:${agent.id}:${params.toolName}:${ts}:${params.nonceHeader}`;
+    try {
+      const pubJwk = JSON.parse(agent.pq_public_key_jwk || agent.public_key_jwk) as JsonWebKey;
+      if (isMlDsaAlgorithm(agent.key_algorithm)) {
+        const valid = await verifyMlDsa(
+          agent.key_algorithm as MlDsaAlgorithm,
+          pubJwk,
+          canonical,
+          params.signatureHeader
+        );
+        if (!valid) return { ok: false, status: 403, reason: "agent_signature_invalid" };
+        verifiedPqSig = true;
+      } else if (agent.key_algorithm === "hybrid-ed25519-ml-dsa-65" && agent.pq_public_key_jwk) {
+        const pqJwk = JSON.parse(agent.pq_public_key_jwk) as JsonWebKey;
+        const valid = await verifyMlDsa("ML-DSA-65", pqJwk, canonical, params.signatureHeader);
+        if (!valid) return { ok: false, status: 403, reason: "agent_pq_signature_invalid" };
+        verifiedPqSig = true;
+      } else if (agent.key_algorithm === "Ed25519") {
+        const valid = await verifyEd25519(pubJwk, canonical, params.signatureHeader);
+        if (!valid) return { ok: false, status: 403, reason: "agent_signature_invalid" };
+      } else {
+        return { ok: false, status: 403, reason: "unsupported_agent_algorithm" };
+      }
+    } catch {
+      return { ok: false, status: 403, reason: "agent_signature_verification_error" };
+    }
+  }
+
+  return { ok: true, agent, verifiedPqSig };
+}
+
+/**
+ * Enforces emergency kill switches, Risk Engine, and Fail-Closed Zero-Trust Policy Engine
+ * at the final execution boundary (for free tools, paid tools, and Code Mode sub-tools).
+ * NEVER fails open if D1 or policy configuration is unavailable or corrupted.
+ */
+async function enforceExecutionPolicyBoundary(params: {
+  c: Context<AppEnv>;
+  tenant: TenantRoutingRecord;
+  toolName: string;
+  amountAtomic: string;
+  network: string;
+  asset: string;
+  isSimulatedPayment: boolean;
+  agentIdHeader: string | null;
+  verifiedAgent: AgentIdentityRecord | null;
+  verifiedAgentPq: boolean;
+  delegationDepth: number;
+  payerActor: string;
+  consumeApproval?: boolean;
+}): Promise<BoundaryCheckOutcome | BoundaryCheckFailure> {
+  const { c, tenant, toolName, amountAtomic, network, asset, isSimulatedPayment, agentIdHeader } = params;
+
+  if (c.env.EMERGENCY_SUSPEND_ALL === "true") {
+    emitSecurityEvent({
+      event: "policy.denied",
+      severity: "critical",
+      tenantId: tenant.id,
+      tenantSubdomain: tenant.subdomain,
+      actor: agentIdHeader ?? params.payerActor,
+      reason: "global_execution_suspended",
+      metadata: { tool: toolName }
+    });
+    return {
+      ok: false,
+      httpStatus: 503,
+      rpcCode: -32005,
+      message: "Gateway execution temporarily suspended by emergency kill switch."
+    };
+  }
+
+  let tenantPolicyRow: {
+    default_policy_effect?: string | null;
+    execution_suspended?: number | null;
+    suspended_reason?: string | null;
+  } | null;
+  let activeRules: PolicyRuleRecord[] = [];
+  let approvalVerified = false;
+  let validApprovalId: string | null = null;
+
+  try {
+    tenantPolicyRow = await c.env.DB.prepare(
+      `SELECT default_policy_effect, execution_suspended, suspended_reason
+       FROM tenants
+       WHERE id = ? AND is_active = 1 AND status = 'active' AND deleted_at IS NULL
+       LIMIT 1`
+    )
+      .bind(tenant.id)
+      .first<{
+        default_policy_effect?: string | null;
+        execution_suspended?: number | null;
+        suspended_reason?: string | null;
+      }>();
+
+    if (!tenantPolicyRow) {
+      return {
+        ok: false,
+        httpStatus: 404,
+        rpcCode: -32003,
+        message: "Tenant is inactive or deleted."
+      };
+    }
+
+    if (Number(tenantPolicyRow.execution_suspended ?? 0) === 1) {
+      emitSecurityEvent({
+        event: "policy.denied",
+        severity: "critical",
+        tenantId: tenant.id,
+        tenantSubdomain: tenant.subdomain,
+        actor: agentIdHeader ?? params.payerActor,
+        reason: "tenant_execution_suspended",
+        metadata: { tool: toolName }
+      });
+      return {
+        ok: false,
+        httpStatus: 403,
+        rpcCode: -32003,
+        message: `Execution suspended for tenant '${tenant.subdomain}': ${tenantPolicyRow.suspended_reason || "emergency lock active"}.`
+      };
+    }
+
+    const rulesRes = await c.env.DB.prepare(
+      "SELECT id, tenant_id, name, effect, priority, conditions_json, is_active FROM policy_rules WHERE tenant_id = ? AND is_active = 1 ORDER BY priority ASC"
+    )
+      .bind(tenant.id)
+      .all<PolicyRuleRecord>();
+    activeRules = rulesRes.results ?? [];
+
+    const approvalId = c.req.header("X-Port4-Approval-Id")?.trim();
+    if (approvalId) {
+      const appRow = await c.env.DB.prepare(
+        `SELECT id, tool_name, amount_atomic, network, agent_id, status, expires_at, consumed_at
+         FROM approval_requests
+         WHERE id = ? AND tenant_id = ? LIMIT 1`
+      )
+        .bind(approvalId, tenant.id)
+        .first<{
+          id: string;
+          tool_name: string;
+          amount_atomic: string;
+          network: string;
+          agent_id: string | null;
+          status: string;
+          expires_at: string;
+          consumed_at: string | null;
+        }>();
+      if (
+        appRow &&
+        appRow.status === "approved" &&
+        !appRow.consumed_at &&
+        Date.parse(appRow.expires_at) > Date.now() &&
+        (appRow.tool_name === "*" || appRow.tool_name === toolName) &&
+        appRow.network === network &&
+        BigInt(appRow.amount_atomic || "0") >= BigInt(amountAtomic || "0") &&
+        (!appRow.agent_id || appRow.agent_id === agentIdHeader)
+      ) {
+        approvalVerified = true;
+        validApprovalId = appRow.id;
+      }
+    }
+  } catch (err) {
+    emitSecurityEvent({
+      event: "policy.denied",
+      severity: "critical",
+      tenantId: tenant.id,
+      tenantSubdomain: tenant.subdomain,
+      actor: agentIdHeader ?? params.payerActor,
+      reason: "policy_store_unavailable",
+      metadata: {
+        tool: toolName,
+        error: err instanceof Error ? err.message : "db_error"
+      }
+    });
+    return {
+      ok: false,
+      httpStatus: 503,
+      rpcCode: -32005,
+      message: "Zero-trust policy store unavailable (fail-closed)."
+    };
+  }
+
+  const pqContext = c.get("pqAuthContext");
+  const tapVerified = c.get("tapVerified");
+  const isPostQuantumAuth = Boolean(
+    pqContext?.verified || tapVerified?.isPostQuantum || params.verifiedAgentPq
+  );
+
+  const agentExtra = params.verifiedAgent as
+    | (AgentIdentityRecord & { daily_spent_atomic?: string })
+    | null;
+
+  const riskEval = evaluateAgentRisk({
+    amountAtomic,
+    agentMaxPerCallAtomic: agentExtra?.max_per_call_atomic,
+    agentDailySpentAtomic: agentExtra?.daily_spent_atomic,
+    agentMaxDailySpendAtomic: agentExtra?.max_daily_spend_atomic,
+    delegationDepth: params.delegationDepth,
+    isSimulatedPayment,
+    upstreamVerified: tenant.upstream_verified === 1,
+    tapVerified: Boolean(tapVerified),
+    postQuantumAuthenticated: isPostQuantumAuth,
+    requirePostQuantum: c.env.POST_QUANTUM_ONLY === "true"
+  });
+
+  if (riskEval.decision === "block") {
+    emitSecurityEvent({
+      event: "risk.blocked",
+      severity: "critical",
+      tenantId: tenant.id,
+      tenantSubdomain: tenant.subdomain,
+      actor: agentIdHeader ?? params.payerActor,
+      reason: `risk_score_${riskEval.score}`,
+      metadata: { tool: toolName, factors: riskEval.factors.map((f) => f.code) }
+    });
+    return {
+      ok: false,
+      httpStatus: 403,
+      rpcCode: -32004,
+      message: `Request blocked by Port4 Risk Engine (score=${riskEval.score}).`
+    };
+  }
+
+  const defaultDeny =
+    tenantPolicyRow.default_policy_effect === "deny" || c.env.POLICY_DEFAULT_DENY === "true";
+
+  const countryCode = (c.req.raw.cf as { country?: string } | undefined)?.country ?? null;
+  const authMethod = pqContext?.method ?? (tapVerified ? "tap" : "x402");
+
+  const policyDecision = evaluateZeroTrustPolicy(
+    activeRules,
+    {
+      tenantId: tenant.id,
+      toolName,
+      amountAtomic,
+      network,
+      asset,
+      agentId: agentIdHeader,
+      principal: params.verifiedAgent?.user_id ?? null,
+      authMethod,
+      delegationDepth: params.delegationDepth,
+      riskScore: riskEval.score,
+      isPostQuantumAuth,
+      tapVerified: Boolean(tapVerified),
+      isSimulatedPayment,
+      countryCode,
+      approvalVerified
+    },
+    { defaultEffect: defaultDeny ? "deny" : "allow" }
+  );
+
+  if (!policyDecision.allowed) {
+    emitSecurityEvent({
+      event: "policy.denied",
+      severity: "high",
+      tenantId: tenant.id,
+      tenantSubdomain: tenant.subdomain,
+      actor: agentIdHeader ?? params.payerActor,
+      reason: policyDecision.reason,
+      metadata: {
+        tool: toolName,
+        ruleId: policyDecision.matchedRuleId,
+        decisionType: policyDecision.decisionType
+      }
+    });
+    return {
+      ok: false,
+      httpStatus: 403,
+      rpcCode: -32003,
+      message: `Zero-trust policy denied: ${policyDecision.reason}`
+    };
+  }
+
+  if (validApprovalId && params.consumeApproval !== false) {
+    const consumeRes = await c.env.DB.prepare(
+      `UPDATE approval_requests SET consumed_at = ?
+       WHERE id = ? AND status = 'approved' AND consumed_at IS NULL`
+    )
+      .bind(new Date().toISOString(), validApprovalId)
+      .run()
+      .catch(() => null);
+    if (!consumeRes || (consumeRes.meta?.changes ?? 0) === 0) {
+      return {
+        ok: false,
+        httpStatus: 403,
+        rpcCode: -32003,
+        message: "Approval token already consumed or unavailable (fail-closed)."
+      };
+    }
+  }
+
+  return { ok: true, riskScore: riskEval.score, isPostQuantumAuth };
+}
+
 export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
   const mcp = c.get("mcp");
   const tenant = c.get("tenant");
@@ -347,6 +705,31 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
   if (mcp.method === "tools/call") {
     // 2a. Free progressive discovery (`search`) in OpenAPI Code Mode
     if (tenant.mcp_mode === "openapi_codemode" && mcp.toolName === "search") {
+      const searchBoundary = await enforceExecutionPolicyBoundary({
+        c,
+        tenant,
+        toolName: "search",
+        amountAtomic: "0",
+        network: tenant.network,
+        asset: resolveUsdcAsset(tenant.network, c.env.X402_USDC_ASSET),
+        isSimulatedPayment: false,
+        agentIdHeader: c.req.header("X-Port4-Agent-Id")?.trim() || null,
+        verifiedAgent: null,
+        verifiedAgentPq: false,
+        delegationDepth: 0,
+        payerActor: "discovery",
+        consumeApproval: false
+      });
+      if (!searchBoundary.ok) {
+        return c.json(
+          {
+            jsonrpc: "2.0",
+            id: mcp.rpcId,
+            error: { code: searchBoundary.rpcCode, message: searchBoundary.message }
+          },
+          searchBoundary.httpStatus
+        );
+      }
       const query = typeof mcp.arguments.query === "string" ? mcp.arguments.query : "";
       const limit = typeof mcp.arguments.limit === "number" ? mcp.arguments.limit : 12;
       const searchResult = searchTenantTools(tenant, query, limit);
@@ -408,23 +791,93 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
       );
     }
 
-    // Enforce hierarchical Agent Delegation chain when X-Port4-Delegation-Id header is supplied
-    // Uses atomic pre-debit BEFORE upstream execution to eliminate TOCTOU double-spend races.
+    // Enforce standalone X-Port4-Agent-Id identity (if provided) and hierarchical Agent Delegation chain
     const delegationIdHeader = c.req.header("X-Port4-Delegation-Id")?.trim();
     const agentIdHeader = c.req.header("X-Port4-Agent-Id")?.trim() || null;
     let activeDelegationChainIds: string[] = [];
     let delegationDepth = 0;
+    let verifiedAgent: AgentIdentityRecord | null = null;
+    let verifiedAgentPq = false;
+
+    if (agentIdHeader) {
+      try {
+        const agentCheck = await verifyStandaloneAgentIdentity({
+          db: c.env.DB,
+          tenantId: tenant.id,
+          agentId: agentIdHeader,
+          toolName: tool.name,
+          amountAtomic: tool.price_atomic,
+          signatureHeader: c.req.header("X-Port4-Agent-Signature")?.trim(),
+          timestampHeader: c.req.header("X-Port4-Agent-Timestamp")?.trim(),
+          nonceHeader: c.req.header("X-Port4-Agent-Nonce")?.trim(),
+          requestUrl: c.req.url
+        });
+        if (!agentCheck.ok) {
+          emitSecurityEvent({
+            event: "policy.denied",
+            severity: "high",
+            tenantId: tenant.id,
+            tenantSubdomain: tenant.subdomain,
+            actor: agentIdHeader,
+            reason: agentCheck.reason,
+            metadata: { tool: tool.name }
+          });
+          return c.json(
+            {
+              jsonrpc: "2.0",
+              id: mcp.rpcId,
+              error: { code: -32003, message: `Agent identity denied: ${agentCheck.reason}` }
+            },
+            agentCheck.status
+          );
+        }
+        verifiedAgent = agentCheck.agent;
+        verifiedAgentPq = agentCheck.verifiedPqSig;
+        if (verifiedAgentPq) {
+          c.set("pqAuthContext", {
+            verified: true,
+            method: "pq_agent_key",
+            alg: verifiedAgent.key_algorithm,
+            keyThumbprint: verifiedAgent.key_thumbprint
+          });
+        }
+      } catch {
+        return c.json(
+          {
+            jsonrpc: "2.0",
+            id: mcp.rpcId,
+            error: { code: -32005, message: "Agent identity store unavailable (fail-closed)." }
+          },
+          503
+        );
+      }
+    }
 
     if (delegationIdHeader) {
-      const delCheck = await verifyD1DelegationForCall({
-        db: c.env.DB,
-        tenantId: tenant.id,
-        delegationId: delegationIdHeader,
-        expectedDelegateAgentId: agentIdHeader,
-        toolName: tool.name,
-        amountAtomic: tool.price_atomic,
-        signingSecret: c.env.JWT_SECRET
-      });
+      let delCheck: Awaited<ReturnType<typeof verifyD1DelegationForCall>>;
+      try {
+        delCheck = await verifyD1DelegationForCall({
+          db: c.env.DB,
+          tenantId: tenant.id,
+          delegationId: delegationIdHeader,
+          expectedDelegateAgentId: agentIdHeader,
+          toolName: tool.name,
+          amountAtomic: tool.price_atomic,
+          signingSecret: c.env.JWT_SECRET,
+          postQuantumOnly: c.env.POST_QUANTUM_ONLY === "true",
+          network: effectiveReceipt.network,
+          asset: resolveUsdcAsset(effectiveReceipt.network, c.env.X402_USDC_ASSET)
+        });
+      } catch {
+        return c.json(
+          {
+            jsonrpc: "2.0",
+            id: mcp.rpcId,
+            error: { code: -32005, message: "Delegation verification store unavailable (fail-closed)." }
+          },
+          503
+        );
+      }
       if (!delCheck.ok) {
         emitSecurityEvent({
           event: "delegation.denied",
@@ -478,95 +931,41 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
       delegationDepth = delCheck.effectiveDepth;
     }
 
-    // Evaluate real-time risk score & tenant Zero-Trust Policy Engine BEFORE upstream execution
-    const riskEval = evaluateAgentRisk({
+    const effectiveAsset =
+      c.get("paymentContext")?.asset ??
+      resolveUsdcAsset(effectiveReceipt.network, c.env.X402_USDC_ASSET);
+
+    const boundaryOutcome = await enforceExecutionPolicyBoundary({
+      c,
+      tenant,
+      toolName: tool.name,
       amountAtomic: tool.price_atomic,
-      delegationDepth,
+      network: effectiveReceipt.network,
+      asset: effectiveAsset,
       isSimulatedPayment: effectiveReceipt.mode === "sandbox",
-      upstreamVerified: tenant.upstream_verified === 1,
-      tapVerified: Boolean(tapVerified),
-      requirePostQuantum: c.env.POST_QUANTUM_ONLY === "true"
+      agentIdHeader,
+      verifiedAgent,
+      verifiedAgentPq,
+      delegationDepth,
+      payerActor: effectiveReceipt.payer,
+      consumeApproval: true
     });
 
-    if (riskEval.decision === "block") {
+    if (!boundaryOutcome.ok) {
       if (activeDelegationChainIds.length > 0) {
         await refundD1DelegationChain(c.env.DB, activeDelegationChainIds, tool.price_atomic);
       }
-      emitSecurityEvent({
-        event: "risk.blocked",
-        severity: "critical",
-        tenantId: tenant.id,
-        tenantSubdomain: tenant.subdomain,
-        actor: agentIdHeader ?? effectiveReceipt.payer,
-        reason: `risk_score_${riskEval.score}`,
-        metadata: { tool: tool.name, factors: riskEval.factors.map((f) => f.code) }
-      });
       return c.json(
         {
           jsonrpc: "2.0",
           id: mcp.rpcId,
           error: {
-            code: -32004,
-            message: `Request blocked by Port4 Risk Engine (score=${riskEval.score}).`
+            code: boundaryOutcome.rpcCode,
+            message: boundaryOutcome.message
           }
         },
-        403
+        boundaryOutcome.httpStatus
       );
-    }
-
-    try {
-      const rulesRes = await c.env.DB.prepare(
-        "SELECT id, tenant_id, name, effect, priority, conditions_json, is_active FROM policy_rules WHERE tenant_id = ? AND is_active = 1 ORDER BY priority ASC"
-      )
-        .bind(tenant.id)
-        .all<PolicyRuleRecord>();
-      const activeRules = rulesRes.results ?? [];
-      const defaultDeny = c.env.POLICY_DEFAULT_DENY === "true";
-      if (activeRules.length > 0 || defaultDeny) {
-        const policyDecision = evaluateZeroTrustPolicy(
-          activeRules,
-          {
-            tenantId: tenant.id,
-            toolName: tool.name,
-            amountAtomic: tool.price_atomic,
-            network: effectiveReceipt.network,
-            agentId: agentIdHeader,
-            delegationDepth,
-            riskScore: riskEval.score,
-            isPostQuantumAuth: false,
-            tapVerified: Boolean(tapVerified),
-            isSimulatedPayment: effectiveReceipt.mode === "sandbox"
-          },
-          { defaultEffect: defaultDeny ? "deny" : "allow" }
-        );
-        if (!policyDecision.allowed) {
-          if (activeDelegationChainIds.length > 0) {
-            await refundD1DelegationChain(c.env.DB, activeDelegationChainIds, tool.price_atomic);
-          }
-          emitSecurityEvent({
-            event: "policy.denied",
-            severity: "high",
-            tenantId: tenant.id,
-            tenantSubdomain: tenant.subdomain,
-            actor: agentIdHeader ?? effectiveReceipt.payer,
-            reason: policyDecision.reason,
-            metadata: { tool: tool.name, ruleId: policyDecision.matchedRuleId }
-          });
-          return c.json(
-            {
-              jsonrpc: "2.0",
-              id: mcp.rpcId,
-              error: {
-                code: -32003,
-                message: `Zero-trust policy denied: ${policyDecision.reason}`
-              }
-            },
-            403
-          );
-        }
-      }
-    } catch {
-      // Allow tenants on pre-0012 local schemas where policy_rules table may not exist yet
     }
 
     const colo = (c.req.raw.cf as { colo?: string } | undefined)?.colo ?? "LOCAL";
@@ -586,8 +985,26 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
         tenant,
         code,
         authorizedAtomicBudget: tool.price_atomic,
-        dispatchTool: async (subTool, subArgs, subcallIndex) =>
-          dispatchUpstreamTool({
+        dispatchTool: async (subTool, subArgs, subcallIndex) => {
+          const subPolicy = await enforceExecutionPolicyBoundary({
+            c,
+            tenant,
+            toolName: subTool.name,
+            amountAtomic: subTool.price_atomic,
+            network: effectiveReceipt.network,
+            asset: effectiveAsset,
+            isSimulatedPayment: effectiveReceipt.mode === "sandbox",
+            agentIdHeader,
+            verifiedAgent,
+            verifiedAgentPq,
+            delegationDepth,
+            payerActor: effectiveReceipt.payer,
+            consumeApproval: false
+          });
+          if (!subPolicy.ok) {
+            throw new Error(subPolicy.message);
+          }
+          return dispatchUpstreamTool({
             env: c.env,
             tenant,
             tool: subTool,
@@ -597,7 +1014,8 @@ export async function handleMcpRequest(c: Context<AppEnv>): Promise<Response> {
             requestId: `${requestId}_s${subcallIndex}`,
             idempotencyKey: `${idempotencyKey}:${subTool.name}:${subcallIndex}`,
             tapVerified
-          })
+          });
+        }
       });
 
       if (!execOutcome.ok) {

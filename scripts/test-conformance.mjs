@@ -1072,7 +1072,7 @@ registerTest("T1-F1-06", "F1", 1, async () => {
 
 // --- F2: D1 Schema & Migrations ---
 registerTest("T1-F2-01", "F2", 1, async () => {
-  assert.equal(MIGRATION_SQL_LIST.length, 12);
+  assert.equal(MIGRATION_SQL_LIST.length, 13);
   const db = new MockD1Database(true);
   try {
     const fk = await db.prepare("PRAGMA foreign_key_check").all();
@@ -2660,13 +2660,22 @@ registerTest("T1-PQ-04", "F9", 1, async () => {
     network: requirement.network,
     asset: requirement.asset,
     payTo: requirement.payTo,
+    payer: "0x1111111111111111111111111111111111111111",
     amount: requirement.amount,
     validAfter: String(nowSec - 5),
     validBefore: String(nowSec + 60),
-    nonce: `0x${crypto.randomBytes(32).toString("hex")}`
+    nonce: `0x${crypto.randomBytes(16).toString("hex")}`,
+    paymentId: `pay_${crypto.randomBytes(8).toString("hex")}`,
+    tenantId: "demo",
+    toolName: "ping"
   };
+  const canonicalPayload = {};
+  for (const k of Object.keys({ ...authorization, version: 2 }).sort()) {
+    canonicalPayload[k] = k === "version" ? 2 : authorization[k];
+  }
+  const canonicalMessage = `port4:x402-pq:v2:${JSON.stringify(canonicalPayload)}`;
   const sig = crypto
-    .sign(null, Buffer.from(JSON.stringify(authorization), "utf8"), privateKey)
+    .sign(null, Buffer.from(canonicalMessage, "utf8"), privateKey)
     .toString("base64url");
   const decoded = {
     x402Version: 2,
@@ -3174,7 +3183,7 @@ registerTest("T1-F14-03", "F14", 1, async () => {
 
 registerTest("T1-F14-04", "F14", 1, async () => {
   assert.equal(MIGRATION_FILES[0], "0001_init.sql");
-  assert.equal(MIGRATION_FILES[MIGRATION_FILES.length - 1], "0012_enterprise_pq_and_ledger.sql");
+  assert.equal(MIGRATION_FILES[MIGRATION_FILES.length - 1], "0013_institutional_hardening.sql");
 });
 
 registerTest("T1-F14-05", "F14", 1, async () => {
