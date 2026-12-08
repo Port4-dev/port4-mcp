@@ -10,6 +10,7 @@
 
 import { bytesToBase64Url } from "./mpp-tempo";
 import { fetchNoRedirects } from "./safe-fetch";
+import { parseMlDsaSpkiPublicKey, verifyMlDsa } from "./post-quantum";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -39,6 +40,7 @@ export interface TapVerifiedResult {
   agentName: string;
   simulated: boolean;
   tag: "agent-browser-auth" | "agent-payer-auth";
+  alg: TapSignatureAlg;
   covered: string[];
   expires: number;
 }
@@ -447,7 +449,7 @@ async function importEd25519FromBase64Pem(
 async function importMlDsaFromBase64Pem(
   base64Pem: string,
   webAlg: MlDsaWebCryptoAlg
-): Promise<{ cryptoKey: CryptoKey; thumbprint: string } | null> {
+): Promise<{ publicKeyJwk: JsonWebKey; thumbprint: string } | null> {
   try {
     const pemText = decoder.decode(base64ToBytes(base64Pem));
     const b64Body = pemText
@@ -455,18 +457,9 @@ async function importMlDsaFromBase64Pem(
       .replace(/-----END PUBLIC KEY-----/g, "")
       .replace(/\s+/g, "");
     const spki = base64ToBytes(b64Body);
-    const spkiBuf = spki.buffer.slice(spki.byteOffset, spki.byteOffset + spki.byteLength) as ArrayBuffer;
-    const cryptoKey = await crypto.subtle.importKey(
-      "spki",
-      spkiBuf,
-      { name: webAlg } as Parameters<SubtleCrypto["importKey"]>[2],
-      true,
-      ["verify"]
-    );
-    const jwk = (await crypto.subtle.exportKey("jwk", cryptoKey)) as JsonWebKey & { pub?: string };
-    if (typeof jwk.pub !== "string" || jwk.pub.length === 0) return null;
-    const thumbprint = await computeMlDsaJwkThumbprint(webAlg, jwk.pub);
-    return { cryptoKey, thumbprint };
+    const parsed = await parseMlDsaSpkiPublicKey(spki, webAlg);
+    if (!parsed) return null;
+    return { publicKeyJwk: parsed.publicKeyJwk, thumbprint: parsed.thumbprint };
   } catch {
     return null;
   }
@@ -490,6 +483,7 @@ interface ParsedListing {
     expirationDate: string | null;
   };
   cryptoKey?: CryptoKey;
+  publicKeyJwk?: JsonWebKey;
   algorithm?: TapSignatureAlg;
   webCryptoAlg?: MlDsaWebCryptoAlg | "Ed25519";
   thumbprint?: string;
@@ -549,7 +543,7 @@ async function readListing(
   return {
     agent: agentObj,
     key,
-    cryptoKey: imported.cryptoKey,
+    ...("cryptoKey" in imported ? { cryptoKey: imported.cryptoKey } : { publicKeyJwk: imported.publicKeyJwk }),
     algorithm: normalizedAlg,
     webCryptoAlg,
     thumbprint: imported.thumbprint
@@ -561,14 +555,14 @@ async function signatureVerifies(
   base: Uint8Array,
   signature: Uint8Array
 ): Promise<boolean> {
-  if (!found.cryptoKey || !found.webCryptoAlg) return false;
+  if (!found.webCryptoAlg) return false;
   try {
-    return await crypto.subtle.verify(
-      { name: found.webCryptoAlg } as Parameters<SubtleCrypto["verify"]>[0],
-      found.cryptoKey,
-      signature,
-      base
-    );
+    if (found.webCryptoAlg === "Ed25519") {
+      if (!found.cryptoKey) return false;
+      return await crypto.subtle.verify({ name: "Ed25519" }, found.cryptoKey, signature, base);
+    }
+    if (!found.publicKeyJwk) return false;
+    return await verifyMlDsa(found.webCryptoAlg, found.publicKeyJwk, base, bytesToBase64Url(signature));
   } catch {
     return false;
   }
@@ -876,6 +870,7 @@ export function createTapVerifier(options: {
         agentName: found.agent!.name,
         simulated: found.agent!.simulated === true,
         tag,
+        alg: found.algorithm!,
         covered: components,
         expires
       };

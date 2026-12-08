@@ -21,6 +21,17 @@ import {
 } from "../lib/crypto";
 import { verifyCloudflareAccessJwt } from "../lib/cloudflare-access";
 import {
+  type HybridPublicKeyBundle,
+  type HybridSignatureEnvelope,
+  type MlDsaAlgorithm,
+  buildCanonicalPqPaymentMessage,
+  computeMlDsaPublicThumbprint,
+  isMlDsaAlgorithm,
+  validateMlDsaPublicKeyJwk,
+  verifyHybrid,
+  verifyMlDsa
+} from "../lib/post-quantum";
+import {
   fetchFacilitatorSettle,
   fetchFacilitatorVerify,
   resolveFacilitatorConfig
@@ -55,7 +66,7 @@ interface DecodedX402Signature extends X402PaymentSignaturePayload {
 async function verifyEnterpriseOAuthV2(
   c: Context<AppEnv>,
   tenant: TenantRoutingRecord
-): Promise<{ ok: true } | { ok: false; status: 401 | 403 | 503; error: string }> {
+): Promise<{ ok: true; isPostQuantum?: boolean } | { ok: false; status: 401 | 403 | 503; error: string }> {
   if (tenant.auth_mode !== "x402+oauth_v2") {
     return { ok: true };
   }
@@ -93,7 +104,14 @@ async function verifyEnterpriseOAuthV2(
   if (!verified.ok) {
     return verified;
   }
-  return { ok: true };
+  if (verified.isPostQuantum) {
+    c.set("pqAuthContext", {
+      verified: true,
+      method: "pq_access",
+      alg: verified.alg
+    });
+  }
+  return { ok: true, isPostQuantum: verified.isPostQuantum };
 }
 
 /**
@@ -216,16 +234,37 @@ export function getSandboxSigningSecret(env: AppBindings): string {
   return env.JWT_SECRET;
 }
 
+function isSolanaAddressOrEqual(network: string, a: string, b: string): boolean {
+  if (!a || !b) return false;
+  return getNetworkFamily(network) === "solana" ? a === b : a.toLowerCase() === b.toLowerCase();
+}
+
 /**
  * Derives a canonical, manipulation-resistant payment authorization identity
  * independent of Base64 JSON whitespace or key ordering.
  */
 async function computeCanonicalPaymentFingerprint(
-  decoded: X402PaymentSignaturePayload
+  decoded: X402PaymentSignaturePayload,
+  context?: { tenantId?: string; asset?: string }
 ): Promise<string> {
   const family = getNetworkFamily(decoded.network);
   if (family === "solana" && typeof decoded.payload?.transaction === "string") {
     return sha256Hex(`x402:svm:${decoded.network}:${decoded.payload.transaction.trim()}`);
+  }
+  const payloadRec = decoded.payload as Record<string, unknown> | undefined;
+  const pqAlg = typeof payloadRec?.alg === "string" ? payloadRec.alg.trim().toUpperCase() : "";
+  const rawAuth = payloadRec?.authorization as Record<string, unknown> | undefined;
+  if (pqAlg && rawAuth && isPqPaymentAlgorithm(pqAlg)) {
+    const asset = String(rawAuth.asset ?? context?.asset ?? "").trim();
+    const payTo = String(rawAuth.payTo ?? rawAuth.to ?? "").trim();
+    const payer = String(rawAuth.payer ?? rawAuth.from ?? "").trim();
+    const amount = String(rawAuth.amount ?? rawAuth.value ?? "").trim();
+    const nonce = String(rawAuth.nonce ?? "").trim();
+    const paymentId = String(rawAuth.paymentId ?? "").trim();
+    const tenantRef = String(rawAuth.tenantId ?? context?.tenantId ?? "").trim();
+    return sha256Hex(
+      `x402:pq:${pqAlg}:${decoded.network}:${asset}:${payer}:${payTo}:${amount}:${nonce}:${paymentId}:${tenantRef}`
+    );
   }
   const auth = decoded.payload?.authorization;
   if (auth) {
@@ -285,102 +324,203 @@ async function verifySandboxSignature(
   };
 }
 
-const PQ_PAYMENT_ALGS = new Set(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const);
+const PQ_HYBRID_PAYMENT_ALGS: Record<string, MlDsaAlgorithm> = {
+  "HYBRID-ED25519-ML-DSA-65": "ML-DSA-65",
+  "HYBRID-ED25519-ML-DSA-87": "ML-DSA-87"
+};
+
+export function isPqPaymentAlgorithm(alg: string): boolean {
+  const upper = alg.trim().toUpperCase();
+  return isMlDsaAlgorithm(upper) || upper in PQ_HYBRID_PAYMENT_ALGS;
+}
+
+const VALID_PQ_NONCE_RE = /^[A-Za-z0-9+/_-]{16,128}={0,2}$/;
+const VALID_PAYMENT_ID_RE = /^[A-Za-z0-9._:-]{8,128}$/;
 
 /**
- * Verifies a post-quantum ML-DSA (`ML-DSA-44`/`65`/`87`) signed x402 v2 payment payload
- * at the edge before forwarding to settlement.
+ * Verifies a post-quantum ML-DSA (`ML-DSA-44`/`65`/`87`) or Hybrid (`HYBRID-ED25519-ML-DSA-65`/`87`)
+ * signed x402 v2 payment payload via the unified `@noble/post-quantum` + Web Crypto layer in `post-quantum.ts`.
+ * Uses canonical context-bound serialization covering tenant, tool, network, asset, amount, payee, payer,
+ * validity period, nonce, and payment identifier.
  */
 export async function verifyPqPaymentSignature(
   decoded: X402PaymentSignaturePayload,
-  requirement: X402PaymentRequirement
+  requirement: X402PaymentRequirement,
+  context?: { tenantId?: string; tenantSubdomain?: string; toolName?: string; nowSec?: number }
 ): Promise<{ ok: true; alg: string; payerKeyThumbprint: string } | { ok: false; error: string }> {
   const payload = decoded.payload as Record<string, unknown> | undefined;
-  const alg = typeof payload?.alg === "string" ? payload.alg.toUpperCase() : "";
-  if (!(PQ_PAYMENT_ALGS as Set<string>).has(alg)) {
+  const alg = typeof payload?.alg === "string" ? payload.alg.trim().toUpperCase() : "";
+  if (!isPqPaymentAlgorithm(alg)) {
     return { ok: false, error: "unsupported_pq_payment_algorithm" };
   }
-  const pubJwk = payload?.publicKey as (JsonWebKey & { pub?: string; alg?: string }) | undefined;
-  const sigStr = typeof payload?.signature === "string" ? payload.signature : "";
+
   const auth = payload?.authorization as Record<string, unknown> | undefined;
-  if (!pubJwk || pubJwk.kty !== "AKP" || typeof pubJwk.pub !== "string" || !sigStr || !auth) {
+  if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
     return { ok: false, error: "malformed_pq_payment_payload" };
   }
-  if (pubJwk.alg && pubJwk.alg.toUpperCase() !== alg) {
-    return { ok: false, error: "pq_payment_algorithm_mismatch" };
-  }
 
-  const nowSec = Math.floor(Date.now() / 1000);
-  const validAfter = Number(auth.validAfter);
-  const validBefore = Number(auth.validBefore);
+  // Validate authorization payload fields & context binding
+  const isSolana = getNetworkFamily(requirement.network) === "solana";
+  const authNetwork = typeof auth.network === "string" ? auth.network.trim() : "";
+  const authAsset = typeof auth.asset === "string" ? auth.asset.trim() : "";
+  const authPayTo = typeof auth.payTo === "string" ? auth.payTo.trim() : "";
+  const authPayer =
+    typeof auth.payer === "string"
+      ? auth.payer.trim()
+      : typeof auth.from === "string"
+        ? auth.from.trim()
+        : "";
+  const authAmount = typeof auth.amount === "string" ? auth.amount.trim() : String(auth.amount ?? "");
+  const authNonce = typeof auth.nonce === "string" ? auth.nonce.trim() : "";
+  const authPaymentId = typeof auth.paymentId === "string" ? auth.paymentId.trim() : "";
+  const authTenantId =
+    typeof auth.tenantId === "string" ? auth.tenantId.trim() : requirement.extra.tenant;
+  const authToolName =
+    typeof auth.toolName === "string" ? auth.toolName.trim() : (context?.toolName ?? requirement.extra.tool);
+  const validAfterStr = String(auth.validAfter ?? "").trim();
+  const validBeforeStr = String(auth.validBefore ?? "").trim();
+
   if (
-    auth.network !== requirement.network ||
-    String(auth.payTo ?? "").toLowerCase() !== requirement.payTo.toLowerCase() ||
-    String(auth.amount ?? "") !== requirement.amount ||
-    !Number.isFinite(validAfter) ||
-    !Number.isFinite(validBefore) ||
-    validAfter > nowSec + 30 ||
-    validBefore <= nowSec
+    decoded.x402Version !== 2 ||
+    decoded.scheme !== "exact" ||
+    decoded.network !== requirement.network ||
+    authNetwork !== requirement.network
   ) {
-    return { ok: false, error: "invalid_pq_payment_authorization" };
+    return { ok: false, error: "pq_payment_network_or_version_mismatch" };
   }
 
-  try {
-    const key = await crypto.subtle.importKey(
-      "jwk",
-      pubJwk,
-      { name: alg } as Parameters<SubtleCrypto["importKey"]>[2],
-      false,
-      ["verify"]
-    );
-    const sigBytes = base64UrlToBytes(sigStr);
-    const canonical = new TextEncoder().encode(JSON.stringify(auth));
-    const valid = await crypto.subtle.verify(
-      { name: alg } as Parameters<SubtleCrypto["verify"]>[0],
-      key,
-      sigBytes,
-      canonical
-    );
-    if (!valid) {
-      return { ok: false, error: "invalid_pq_payment_signature" };
-    }
-    const thumbprint = await sha256Hex(JSON.stringify({ alg, kty: "AKP", pub: pubJwk.pub }));
-    return { ok: true, alg, payerKeyThumbprint: thumbprint };
-  } catch {
-    return { ok: false, error: "pq_payment_verification_error" };
+  const assetMatches = isSolana
+    ? authAsset === requirement.asset
+    : authAsset.toLowerCase() === requirement.asset.toLowerCase();
+  if (!authAsset || !assetMatches) {
+    return { ok: false, error: "pq_payment_asset_mismatch" };
   }
+
+  const payToMatches = isSolana
+    ? authPayTo === requirement.payTo
+    : authPayTo.toLowerCase() === requirement.payTo.toLowerCase();
+  if (!authPayTo || !payToMatches) {
+    return { ok: false, error: "pq_payment_payee_mismatch" };
+  }
+
+  if (!/^\d+$/.test(requirement.amount) || authAmount !== requirement.amount) {
+    return { ok: false, error: "pq_payment_amount_mismatch" };
+  }
+
+  if (!authPayer || !VALID_PQ_NONCE_RE.test(authNonce) || !VALID_PAYMENT_ID_RE.test(authPaymentId)) {
+    return { ok: false, error: "pq_payment_missing_nonce_or_payment_id" };
+  }
+
+  if (context?.tenantId || context?.tenantSubdomain) {
+    const matchesTenant =
+      authTenantId === context.tenantId || authTenantId === context.tenantSubdomain;
+    if (!matchesTenant) {
+      return { ok: false, error: "pq_payment_tenant_mismatch" };
+    }
+  }
+  if (context?.toolName && authToolName !== context.toolName) {
+    return { ok: false, error: "pq_payment_tool_mismatch" };
+  }
+
+  if (!/^\d+$/.test(validAfterStr) || !/^\d+$/.test(validBeforeStr)) {
+    return { ok: false, error: "invalid_pq_payment_validity_window" };
+  }
+  const nowSec = context?.nowSec ?? Math.floor(Date.now() / 1000);
+  const validAfter = Number(validAfterStr);
+  const validBefore = Number(validBeforeStr);
+  if (
+    !Number.isSafeInteger(validAfter) ||
+    !Number.isSafeInteger(validBefore) ||
+    validAfter > nowSec + 30 ||
+    validBefore <= nowSec ||
+    validBefore <= validAfter ||
+    validBefore - validAfter > 3600
+  ) {
+    return { ok: false, error: "invalid_pq_payment_authorization_window" };
+  }
+
+  const canonicalMsg = buildCanonicalPqPaymentMessage({
+    version: 2,
+    tenantId: authTenantId,
+    toolName: authToolName,
+    network: authNetwork,
+    asset: authAsset,
+    amount: authAmount,
+    payTo: authPayTo,
+    payer: authPayer,
+    validAfter: validAfterStr,
+    validBefore: validBeforeStr,
+    nonce: authNonce,
+    paymentId: authPaymentId
+  });
+
+  const hybridMlDsaAlg = PQ_HYBRID_PAYMENT_ALGS[alg];
+  if (hybridMlDsaAlg) {
+    const bundle = payload?.publicKeyBundle as HybridPublicKeyBundle | undefined;
+    const envelope = payload?.signatureEnvelope as HybridSignatureEnvelope | undefined;
+    if (!bundle || !envelope || bundle.mlDsaAlg !== hybridMlDsaAlg) {
+      return { ok: false, error: "malformed_hybrid_pq_payment_payload" };
+    }
+    const hybridRes = await verifyHybrid(bundle, canonicalMsg, envelope, "port4-x402-payment");
+    if (!hybridRes.ok) {
+      return { ok: false, error: hybridRes.reason ?? "invalid_hybrid_pq_payment_signature" };
+    }
+    return { ok: true, alg, payerKeyThumbprint: bundle.thumbprint };
+  }
+
+  const typedAlg = alg as MlDsaAlgorithm;
+  const sigStr = typeof payload?.signature === "string" ? payload.signature.trim() : "";
+  const pubCheck = validateMlDsaPublicKeyJwk(typedAlg, payload?.publicKey);
+  if (!pubCheck.ok) {
+    return { ok: false, error: pubCheck.error };
+  }
+  if (!sigStr) {
+    return { ok: false, error: "missing_pq_payment_signature" };
+  }
+
+  const valid = await verifyMlDsa(typedAlg, pubCheck.normalizedJwk, canonicalMsg, sigStr);
+  if (!valid) {
+    return { ok: false, error: "invalid_pq_payment_signature" };
+  }
+  const thumbprint = await computeMlDsaPublicThumbprint(typedAlg, pubCheck.normalizedJwk.pub);
+  return { ok: true, alg: typedAlg, payerKeyThumbprint: thumbprint };
 }
 
 async function verifyAndSettleViaFacilitator(
   env: AppBindings,
   decoded: X402PaymentSignaturePayload,
   requirement: X402PaymentRequirement,
-  isPlatformFee: boolean
-): Promise<X402SettlementReceipt> {
-  const payloadAlg =
-    typeof (decoded.payload as Record<string, unknown> | undefined)?.alg === "string"
-      ? String((decoded.payload as Record<string, unknown>).alg).toUpperCase()
-      : "";
-  if ((PQ_PAYMENT_ALGS as Set<string>).has(payloadAlg)) {
-    const pqCheck = await verifyPqPaymentSignature(decoded, requirement);
+  isPlatformFee: boolean,
+  pqContext?: { tenantId: string; tenantSubdomain: string; toolName: string }
+): Promise<X402SettlementReceipt & { pqVerified?: { alg: string; keyThumbprint: string } }> {
+  const payloadRec = decoded.payload as Record<string, unknown> | undefined;
+  const payloadAlg = typeof payloadRec?.alg === "string" ? payloadRec.alg.trim().toUpperCase() : "";
+  const rawAuth = payloadRec?.authorization as Record<string, unknown> | undefined;
+  const payerFallback =
+    (typeof rawAuth?.payer === "string" ? rawAuth.payer : rawAuth?.from as string | undefined) ?? "unknown";
+  let pqVerified: { alg: string; keyThumbprint: string } | undefined;
+
+  if (payloadAlg.length > 0) {
+    const pqCheck = await verifyPqPaymentSignature(decoded, requirement, pqContext);
     if (!pqCheck.ok) {
       return {
         success: false,
         transaction: "",
         network: requirement.network,
-        payer: decoded.payload?.authorization?.from ?? "unknown",
+        payer: payerFallback,
         errorReason: pqCheck.error,
         mode: "facilitator",
         isPlatformFee,
         payTo: requirement.payTo
       };
     }
+    pqVerified = { alg: pqCheck.alg, keyThumbprint: pqCheck.payerKeyThumbprint };
   } else if (env.POST_QUANTUM_ONLY === "true") {
     return {
       success: false,
       transaction: "",
       network: requirement.network,
-      payer: decoded.payload?.authorization?.from ?? "unknown",
+      payer: payerFallback,
       errorReason: "post_quantum_payment_signature_required",
       mode: "facilitator",
       isPlatformFee,
@@ -555,13 +695,14 @@ async function verifyAndSettleViaFacilitator(
     success: validSettlement,
     transaction: txHash,
     network: settleJson.network ?? requirement.network,
-    payer: settleJson.payer ?? verifyJson.payer ?? decoded.payload?.authorization?.from ?? "unknown",
+    payer: settleJson.payer ?? verifyJson.payer ?? payerFallback,
     errorReason: validSettlement
       ? null
       : (settleJson.errorReason ?? "invalid_facilitator_settlement_receipt"),
     mode: "facilitator",
     isPlatformFee,
-    payTo: requirement.payTo
+    payTo: requirement.payTo,
+    ...(validSettlement && pqVerified ? { pqVerified } : {})
   };
 }
 
@@ -755,6 +896,15 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
 
   // --- Branch A: Tempo OUSD Machine Payments Protocol (`Authorization: Payment <b64url>`) ---
   if (mppToken) {
+    if (c.env.POST_QUANTUM_ONLY === "true" && !c.get("tapVerified")?.isPostQuantum && !c.get("pqAuthContext")?.verified) {
+      return c.json(
+        {
+          error: "post_quantum_auth_required",
+          message: "POST_QUANTUM_ONLY policy requires ML-DSA authentication (TAP/Access/x402-PQ) for Tempo MPP payments."
+        },
+        403
+      );
+    }
     const expectedChainId = primaryIsTestnet ? TEMPO_TESTNET_CHAIN_ID : TEMPO_MAINNET_CHAIN_ID;
     const defaultTempoRecipient = resolveTempoRecipient(tenant, tenant.payout_wallet);
     const parsedCred = parseAndValidateMppCredential({
@@ -982,7 +1132,15 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
       }
     }
 
-    c.set("x402Receipt", receipt);
+    if (receipt.pqVerified) {
+    c.set("pqAuthContext", {
+      verified: true,
+      method: "pq_payment",
+      alg: receipt.pqVerified.alg,
+      keyThumbprint: receipt.pqVerified.keyThumbprint
+    });
+  }
+  c.set("x402Receipt", receipt);
     c.set("mppReceiptHeader", mppReceiptHeader);
     await next();
 
@@ -1067,8 +1225,10 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
   let effectivePayTo = matchedRequirement.payTo;
   let isPlatformFee = Boolean(matchedRequirement.extra.isPlatformFee);
 
-  // Verify EVM authorization target & amount BEFORE checking replay cache so mismatched context never hits cache
-  if (family === "evm" && decodedSignature.payload?.authorization) {
+  // Verify authorization target & amount BEFORE checking replay cache so mismatched context never hits cache
+  const rawPayloadRec = decodedSignature.payload as Record<string, unknown> | undefined;
+  const isPqPayload = typeof rawPayloadRec?.alg === "string" && rawPayloadRec.alg.trim().length > 0;
+  if (family === "evm" && decodedSignature.payload?.authorization && !isPqPayload) {
     const auth = decodedSignature.payload.authorization;
     const toLower = (auth.to ?? "").toLowerCase();
     const matchesTenantWallet = toLower === tenantWalletForNetwork.toLowerCase();
@@ -1080,6 +1240,26 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
         {
           error: "invalid_payment_authorization_target",
           message: "Payment authorization recipient or amount does not match this tool's requirement."
+        },
+        402
+      );
+    }
+    effectivePayTo = matchesTreasury && networkTreasury ? networkTreasury : tenantWalletForNetwork;
+    isPlatformFee = matchesTreasury && !matchesTenantWallet;
+  } else if (isPqPayload && rawPayloadRec?.authorization) {
+    const pqAuth = rawPayloadRec.authorization as Record<string, unknown>;
+    const rawPayTo = String(pqAuth.payTo ?? "");
+    const rawAmount = String(pqAuth.amount ?? "");
+    const matchesTenantWallet = isSolanaAddressOrEqual(matchedRequirement.network, rawPayTo, tenantWalletForNetwork);
+    const matchesTreasury = Boolean(
+      networkTreasury && isSolanaAddressOrEqual(matchedRequirement.network, rawPayTo, networkTreasury)
+    );
+    if ((!matchesTenantWallet && !matchesTreasury) || rawAmount !== matchedRequirement.amount) {
+      c.header("PAYMENT-REQUIRED", paymentRequiredHeader);
+      return c.json(
+        {
+          error: "invalid_payment_authorization_target",
+          message: "Post-quantum payment authorization recipient or amount does not match this tool's requirement."
         },
         402
       );
@@ -1105,7 +1285,10 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
     }
   };
 
-  const paymentFingerprint = await computeCanonicalPaymentFingerprint(decodedSignature);
+  const paymentFingerprint = await computeCanonicalPaymentFingerprint(decodedSignature, {
+    tenantId: tenant.id,
+    asset: requirement.asset
+  });
   const leaseToken = `lease_${randomHex(16)}`;
   const paymentContext: PaymentExecutionContext = {
     tenantId: tenant.id,
@@ -1202,16 +1385,38 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
   c.set("paymentLeaseToken", leaseToken);
   c.set("paymentContext", paymentContext);
 
-  let receipt: X402SettlementReceipt | null = null;
+  let receipt: (X402SettlementReceipt & { pqVerified?: { alg: string; keyThumbprint: string } }) | null = null;
 
   // 5. Previously settled on-chain, upstream had failed -> retry upstream WITHOUT re-settling
   if (replayResult.status === "retry_upstream" && replayResult.receipt) {
     receipt = replayResult.receipt;
   } else {
     if (tenant.subdomain === "demo" && decodedSignature.payload?.mode === "port4-sandbox-demo") {
+      if (c.env.POST_QUANTUM_ONLY === "true") {
+        await replayStub.fetch("https://payment-replay/release", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ operation: "release", leaseToken })
+        });
+        c.header("PAYMENT-REQUIRED", paymentRequiredHeader);
+        return c.json(
+          {
+            error: "post_quantum_payment_signature_required",
+            reason: "post_quantum_only_blocks_simulated_hmac",
+            x402: paymentRequired
+          },
+          402
+        );
+      }
       receipt = await verifySandboxSignature(c.env, decodedSignature, requirement, isPlatformFee);
     } else {
-      receipt = await verifyAndSettleViaFacilitator(c.env, decodedSignature, requirement, isPlatformFee);
+      receipt = await verifyAndSettleViaFacilitator(
+        c.env,
+        decodedSignature,
+        requirement,
+        isPlatformFee,
+        { tenantId: tenant.id, tenantSubdomain: tenant.subdomain, toolName: tool.name }
+      );
     }
 
     if (receipt?.settlementPending) {
@@ -1267,6 +1472,14 @@ export const x402GateMiddleware: MiddlewareHandler<AppEnv> = async (c, next) => 
     }
   }
 
+  if (receipt.pqVerified) {
+    c.set("pqAuthContext", {
+      verified: true,
+      method: "pq_payment",
+      alg: receipt.pqVerified.alg,
+      keyThumbprint: receipt.pqVerified.keyThumbprint
+    });
+  }
   c.set("x402Receipt", receipt);
   await next();
 

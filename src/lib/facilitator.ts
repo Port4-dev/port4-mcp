@@ -3,6 +3,7 @@ import { randomHex } from "./crypto";
 import { bytesToBase64Url, encodeBase64UrlJson } from "./mpp-tempo";
 import { getSupportedNetwork } from "./networks";
 import { fetchNoRedirects } from "./safe-fetch";
+import { signMlDsaPkcs8 } from "./post-quantum";
 
 export interface FacilitatorEndpointConfig {
   baseUrl: string;
@@ -122,7 +123,8 @@ export async function generateCdpJwt(params: {
   const allowLegacyKeys = params.allowLegacyKeys !== false;
 
   let alg: MlDsaAlg | "EdDSA" | "ES256";
-  let signingKey: CryptoKey;
+  let signingKey: CryptoKey | null = null;
+  let mlDsaPkcs8Der: Uint8Array | null = null;
 
   if (secret.startsWith("-----BEGIN")) {
     const isSec1 = secret.includes("BEGIN EC PRIVATE KEY");
@@ -133,17 +135,7 @@ export async function generateCdpJwt(params: {
     const rawDer = base64ToBytes(pemBody);
     const mlDsaAlg = isSec1 ? null : detectMlDsaAlgFromDer(rawDer);
     if (mlDsaAlg) {
-      const pkcs8Buf = rawDer.buffer.slice(
-        rawDer.byteOffset,
-        rawDer.byteOffset + rawDer.byteLength
-      ) as ArrayBuffer;
-      signingKey = await crypto.subtle.importKey(
-        "pkcs8",
-        pkcs8Buf,
-        { name: mlDsaAlg } as Parameters<SubtleCrypto["importKey"]>[2],
-        false,
-        ["sign"]
-      );
+      mlDsaPkcs8Der = rawDer;
       alg = mlDsaAlg;
     } else {
       if (!allowLegacyKeys) {
@@ -167,14 +159,7 @@ export async function generateCdpJwt(params: {
     const raw = base64ToBytes(secret);
     const mlDsaAlg = detectMlDsaAlgFromDer(raw);
     if (mlDsaAlg) {
-      const pkcs8Buf = raw.buffer.slice(raw.byteOffset, raw.byteOffset + raw.byteLength) as ArrayBuffer;
-      signingKey = await crypto.subtle.importKey(
-        "pkcs8",
-        pkcs8Buf,
-        { name: mlDsaAlg } as Parameters<SubtleCrypto["importKey"]>[2],
-        false,
-        ["sign"]
-      );
+      mlDsaPkcs8Der = raw;
       alg = mlDsaAlg;
     } else {
       if (!allowLegacyKeys) {
@@ -214,18 +199,16 @@ export async function generateCdpJwt(params: {
   });
 
   const signingInput = encoder.encode(`${headerB64}.${payloadB64}`);
-  const sigBuf =
-    alg === "EdDSA"
-      ? await crypto.subtle.sign({ name: "Ed25519" }, signingKey, signingInput)
-      : alg === "ES256"
-        ? await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signingKey, signingInput)
-        : await crypto.subtle.sign(
-            { name: alg } as Parameters<SubtleCrypto["sign"]>[0],
-            signingKey,
-            signingInput
+  const sigBytes =
+    mlDsaPkcs8Der
+      ? await signMlDsaPkcs8(alg as MlDsaAlg, mlDsaPkcs8Der, signingInput)
+      : alg === "EdDSA"
+        ? new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signingKey!, signingInput))
+        : new Uint8Array(
+            await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, signingKey!, signingInput)
           );
 
-  return `${headerB64}.${payloadB64}.${bytesToBase64Url(new Uint8Array(sigBuf))}`;
+  return `${headerB64}.${payloadB64}.${bytesToBase64Url(sigBytes)}`;
 }
 
 function validateFacilitatorUrl(rawUrl: string): string {

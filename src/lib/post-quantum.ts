@@ -40,6 +40,73 @@ function isNoblePqHandle(key: unknown): key is NoblePqKeyHandle {
 
 export type MlDsaAlgorithm = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
 export type MlKemAlgorithm = "ML-KEM-768" | "ML-KEM-1024";
+
+export const ML_DSA_SPECS: Record<
+  MlDsaAlgorithm,
+  { pk: number; sk: number; sig: number; oid: readonly number[] }
+> = {
+  // NIST FIPS 204 byte lengths + DER OID 2.16.840.1.101.3.4.3.{17,18,19}
+  "ML-DSA-44": {
+    pk: 1312,
+    sk: 2560,
+    sig: 2420,
+    oid: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x11]
+  },
+  "ML-DSA-65": {
+    pk: 1952,
+    sk: 4032,
+    sig: 3309,
+    oid: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x12]
+  },
+  "ML-DSA-87": {
+    pk: 2592,
+    sk: 4896,
+    sig: 4627,
+    oid: [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x03, 0x13]
+  }
+};
+
+export const ML_KEM_SPECS: Record<MlKemAlgorithm, { pk: number; sk: number; ct: number }> = {
+  "ML-KEM-768": { pk: 1184, sk: 2400, ct: 1088 },
+  "ML-KEM-1024": { pk: 1568, sk: 3168, ct: 1568 }
+};
+
+export function isMlDsaAlgorithm(alg: unknown): alg is MlDsaAlgorithm {
+  return alg === "ML-DSA-44" || alg === "ML-DSA-65" || alg === "ML-DSA-87";
+}
+
+function canonicalizeValue(value: unknown): unknown {
+  if (value === null || typeof value === "boolean" || typeof value === "string") {
+    return value;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value)) {
+      throw new Error("Non-finite number cannot be canonically serialized.");
+    }
+    return value;
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => canonicalizeValue(item));
+  }
+  if (typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const sorted: Record<string, unknown> = {};
+    for (const key of Object.keys(record).sort()) {
+      if (record[key] !== undefined) {
+        sorted[key] = canonicalizeValue(record[key]);
+      }
+    }
+    return sorted;
+  }
+  throw new Error(`Unsupported value type '${typeof value}' for canonical serialization.`);
+}
+
+export function canonicalJsonStringify(value: unknown): string {
+  return JSON.stringify(canonicalizeValue(value));
+}
 export type CryptoSuiteId =
   | "pq-hybrid-v1"
   | "pq-strict-v1"
@@ -164,7 +231,11 @@ function bytesToBase64Url(bytes: Uint8Array): string {
 }
 
 function base64UrlToBytes(input: string): Uint8Array {
-  const padded = input.replace(/-/g, "+").replace(/_/g, "/");
+  const cleaned = input.trim();
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(cleaned)) {
+    throw new Error("Invalid base64url encoding");
+  }
+  const padded = cleaned.replace(/-/g, "+").replace(/_/g, "/");
   const padLen = (4 - (padded.length % 4)) % 4;
   const binary = atob(padded + "=".repeat(padLen));
   const bytes = new Uint8Array(binary.length);
@@ -176,6 +247,317 @@ function base64UrlToBytes(input: string): Uint8Array {
 
 function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
   return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+}
+
+export function validateMlDsaSignatureBytes(alg: MlDsaAlgorithm, sigBytes: Uint8Array): boolean {
+  return sigBytes.byteLength === ML_DSA_SPECS[alg].sig;
+}
+
+export function validateMlDsaPublicKeyJwk(
+  alg: MlDsaAlgorithm,
+  jwk: unknown
+):
+  | {
+      ok: true;
+      pubBytes: Uint8Array;
+      normalizedJwk: JsonWebKey & { kty: "AKP"; alg: MlDsaAlgorithm; pub: string };
+    }
+  | { ok: false; error: string } {
+  if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) {
+    return { ok: false, error: "malformed_pq_public_key" };
+  }
+  const candidate = jwk as JsonWebKey & { pub?: unknown; alg?: unknown };
+  if (candidate.kty !== "AKP" || typeof candidate.pub !== "string" || candidate.pub.length === 0) {
+    return { ok: false, error: "invalid_akp_jwk_format" };
+  }
+  if (candidate.alg !== undefined && String(candidate.alg).toUpperCase() !== alg) {
+    return { ok: false, error: "pq_key_algorithm_mismatch" };
+  }
+  let pubBytes: Uint8Array;
+  try {
+    pubBytes = base64UrlToBytes(candidate.pub);
+  } catch {
+    return { ok: false, error: "invalid_pq_public_key_encoding" };
+  }
+  if (pubBytes.byteLength !== ML_DSA_SPECS[alg].pk) {
+    return { ok: false, error: "invalid_pq_public_key_length" };
+  }
+  return {
+    ok: true,
+    pubBytes,
+    normalizedJwk: {
+      kty: "AKP",
+      alg,
+      pub: bytesToBase64Url(pubBytes)
+    } as JsonWebKey & { kty: "AKP"; alg: MlDsaAlgorithm; pub: string }
+  };
+}
+
+export function validateEd25519PublicKeyJwk(
+  jwk: unknown
+): { ok: true; pubBytes: Uint8Array; normalizedJwk: JsonWebKey } | { ok: false; error: string } {
+  if (!jwk || typeof jwk !== "object" || Array.isArray(jwk)) {
+    return { ok: false, error: "malformed_ed25519_public_key" };
+  }
+  const candidate = jwk as JsonWebKey;
+  if (candidate.kty !== "OKP" || candidate.crv !== "Ed25519" || typeof candidate.x !== "string") {
+    return { ok: false, error: "invalid_ed25519_jwk_format" };
+  }
+  let pubBytes: Uint8Array;
+  try {
+    pubBytes = base64UrlToBytes(candidate.x);
+  } catch {
+    return { ok: false, error: "invalid_ed25519_key_encoding" };
+  }
+  if (pubBytes.byteLength !== 32) {
+    return { ok: false, error: "invalid_ed25519_key_length" };
+  }
+  return {
+    ok: true,
+    pubBytes,
+    normalizedJwk: { kty: "OKP", crv: "Ed25519", x: bytesToBase64Url(pubBytes) }
+  };
+}
+
+export async function computeMlDsaPublicThumbprint(
+  alg: MlDsaAlgorithm,
+  pubBase64Url: string
+): Promise<string> {
+  const canonical = canonicalJsonStringify({ alg, kty: "AKP", pub: pubBase64Url });
+  const digest = await crypto.subtle.digest("SHA-256", encoder.encode(canonical));
+  return bytesToBase64Url(new Uint8Array(digest));
+}
+
+function readAsn1Tlv(
+  bytes: Uint8Array,
+  offset: number
+): { tag: number; contentOffset: number; length: number; endOffset: number } | null {
+  if (offset >= bytes.byteLength) return null;
+  const tag = bytes[offset];
+  if (offset + 1 >= bytes.byteLength) return null;
+  const lenByte = bytes[offset + 1];
+  let length = 0;
+  let contentOffset = offset + 2;
+  if ((lenByte & 0x80) === 0) {
+    length = lenByte;
+  } else {
+    const numOctets = lenByte & 0x7f;
+    if (numOctets === 0 || numOctets > 4 || offset + 2 + numOctets > bytes.byteLength) {
+      return null;
+    }
+    for (let i = 0; i < numOctets; i++) {
+      length = (length << 8) | bytes[offset + 2 + i];
+    }
+    contentOffset = offset + 2 + numOctets;
+  }
+  const endOffset = contentOffset + length;
+  if (length < 0 || endOffset > bytes.byteLength) return null;
+  return { tag, contentOffset, length, endOffset };
+}
+
+function bytesEqual(a: Uint8Array, b: readonly number[] | Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Parses an X.509 SPKI DER ML-DSA public key without relying on runtime Web Crypto ML-DSA support,
+ * ensuring identical validation and Workerd compatibility via `@noble/post-quantum`.
+ */
+export async function parseMlDsaSpkiPublicKey(
+  spkiBytes: Uint8Array,
+  expectedAlg: MlDsaAlgorithm
+): Promise<{
+  alg: MlDsaAlgorithm;
+  publicKeyJwk: JsonWebKey & { kty: "AKP"; alg: MlDsaAlgorithm; pub: string };
+  rawPublicKey: Uint8Array;
+  thumbprint: string;
+} | null> {
+  const outer = readAsn1Tlv(spkiBytes, 0);
+  if (!outer || outer.tag !== 0x30 || outer.endOffset !== spkiBytes.byteLength) return null;
+
+  const algSeq = readAsn1Tlv(spkiBytes, outer.contentOffset);
+  if (!algSeq || algSeq.tag !== 0x30) return null;
+  const oidTlv = readAsn1Tlv(spkiBytes, algSeq.contentOffset);
+  if (!oidTlv || oidTlv.tag !== 0x06) return null;
+  const oidBytes = spkiBytes.subarray(oidTlv.contentOffset, oidTlv.endOffset);
+  if (!bytesEqual(oidBytes, ML_DSA_SPECS[expectedAlg].oid)) return null;
+
+  const bitString = readAsn1Tlv(spkiBytes, algSeq.endOffset);
+  if (
+    !bitString ||
+    bitString.tag !== 0x03 ||
+    bitString.endOffset !== outer.endOffset ||
+    bitString.length < 2
+  ) {
+    return null;
+  }
+  // BIT STRING unused bits byte must be 0x00
+  if (spkiBytes[bitString.contentOffset] !== 0x00) return null;
+  const rawPublicKey = spkiBytes.subarray(bitString.contentOffset + 1, bitString.endOffset);
+  if (rawPublicKey.byteLength !== ML_DSA_SPECS[expectedAlg].pk) return null;
+
+  const pubB64 = bytesToBase64Url(rawPublicKey);
+  const publicKeyJwk = {
+    kty: "AKP",
+    alg: expectedAlg,
+    pub: pubB64
+  } as JsonWebKey & { kty: "AKP"; alg: MlDsaAlgorithm; pub: string };
+  const thumbprint = await computeMlDsaPublicThumbprint(expectedAlg, pubB64);
+  return { alg: expectedAlg, publicKeyJwk, rawPublicKey, thumbprint };
+}
+
+function extractMlDsaSecretKeyFromPkcs8(
+  pkcs8Der: Uint8Array,
+  expectedAlg: MlDsaAlgorithm
+): Uint8Array | null {
+  const outer = readAsn1Tlv(pkcs8Der, 0);
+  if (!outer || outer.tag !== 0x30 || outer.endOffset !== pkcs8Der.byteLength) return null;
+  const versionTlv = readAsn1Tlv(pkcs8Der, outer.contentOffset);
+  if (!versionTlv || versionTlv.tag !== 0x02) return null;
+  const algSeq = readAsn1Tlv(pkcs8Der, versionTlv.endOffset);
+  if (!algSeq || algSeq.tag !== 0x30) return null;
+  const oidTlv = readAsn1Tlv(pkcs8Der, algSeq.contentOffset);
+  if (!oidTlv || oidTlv.tag !== 0x06) return null;
+  if (!bytesEqual(pkcs8Der.subarray(oidTlv.contentOffset, oidTlv.endOffset), ML_DSA_SPECS[expectedAlg].oid)) {
+    return null;
+  }
+  const privOctet = readAsn1Tlv(pkcs8Der, algSeq.endOffset);
+  if (!privOctet || privOctet.tag !== 0x04) return null;
+
+  const inner = pkcs8Der.subarray(privOctet.contentOffset, privOctet.endOffset);
+  const spec = ML_DSA_SPECS[expectedAlg];
+  // Case 1: raw expanded secretKey inside PrivateKey OCTET STRING
+  if (inner.byteLength === spec.sk) {
+    return inner;
+  }
+  // Case 2: [0] IMPLICIT 32-byte seed or 32-byte OCTET STRING
+  if (inner.byteLength === 34 && (inner[0] === 0x80 || inner[0] === 0x04) && inner[1] === 0x20) {
+    const { secretKey } = NOBLE_ML_DSA[expectedAlg].keygen(inner.subarray(2, 34));
+    return secretKey;
+  }
+  if (inner.byteLength === 32) {
+    const { secretKey } = NOBLE_ML_DSA[expectedAlg].keygen(inner);
+    return secretKey;
+  }
+  // Case 3: SEQUENCE { OCTET STRING seed(32), OCTET STRING expandedKey(spec.sk) }
+  const innerSeq = readAsn1Tlv(inner, 0);
+  if (innerSeq && innerSeq.tag === 0x30) {
+    const first = readAsn1Tlv(inner, innerSeq.contentOffset);
+    const second = first ? readAsn1Tlv(inner, first.endOffset) : null;
+    if (second && second.tag === 0x04 && second.length === spec.sk) {
+      return inner.subarray(second.contentOffset, second.endOffset);
+    }
+    if (first && first.tag === 0x04 && first.length === 32) {
+      const { secretKey } = NOBLE_ML_DSA[expectedAlg].keygen(
+        inner.subarray(first.contentOffset, first.endOffset)
+      );
+      return secretKey;
+    }
+  }
+  return null;
+}
+
+/**
+ * Signs a message with an ML-DSA PKCS#8 private key (DER bytes).
+ * Uses Web Crypto where natively supported and falls back seamlessly to `@noble/post-quantum` in Workerd.
+ */
+export async function signMlDsaPkcs8(
+  alg: MlDsaAlgorithm,
+  pkcs8Der: Uint8Array,
+  message: Uint8Array | string
+): Promise<Uint8Array> {
+  const data = typeof message === "string" ? encoder.encode(message) : message;
+  try {
+    const key = await crypto.subtle.importKey(
+      "pkcs8",
+      toArrayBuffer(pkcs8Der),
+      { name: alg } as Parameters<SubtleCrypto["importKey"]>[2],
+      false,
+      ["sign"]
+    );
+    const sigBuf = await crypto.subtle.sign(
+      { name: alg } as Parameters<SubtleCrypto["sign"]>[0],
+      key,
+      toArrayBuffer(data)
+    );
+    return new Uint8Array(sigBuf);
+  } catch {
+    const secretKey = extractMlDsaSecretKeyFromPkcs8(pkcs8Der, alg);
+    if (!secretKey) {
+      throw new Error(`Invalid or unsupported PKCS#8 key material for ${alg}.`);
+    }
+    return NOBLE_ML_DSA[alg].sign(data, secretKey);
+  }
+}
+
+export interface CanonicalPqPaymentFields {
+  version: number;
+  tenantId: string;
+  toolName: string;
+  network: string;
+  asset: string;
+  amount: string;
+  payTo: string;
+  payer: string;
+  validAfter: string;
+  validBefore: string;
+  nonce: string;
+  paymentId: string;
+}
+
+/**
+ * Produces deterministic, collision-resistant canonical serialization for PQ payment signatures,
+ * binding tenant, tool, network, asset, exact atomic amount, payee, payer, validity window,
+ * nonce, and payment identifier independent of JSON property order.
+ */
+export function buildCanonicalPqPaymentMessage(fields: CanonicalPqPaymentFields): string {
+  return `port4:x402-pq:v2:${canonicalJsonStringify({
+    amount: fields.amount,
+    asset: fields.asset,
+    network: fields.network,
+    nonce: fields.nonce,
+    payTo: fields.payTo,
+    payer: fields.payer,
+    paymentId: fields.paymentId,
+    tenantId: fields.tenantId,
+    toolName: fields.toolName,
+    validAfter: fields.validAfter,
+    validBefore: fields.validBefore,
+    version: fields.version
+  })}`;
+}
+
+export async function verifyEd25519(
+  publicKeyJwk: JsonWebKey,
+  message: Uint8Array | string,
+  signatureBase64Url: string
+): Promise<boolean> {
+  try {
+    const keyCheck = validateEd25519PublicKeyJwk(publicKeyJwk);
+    if (!keyCheck.ok) return false;
+    const sigBytes = base64UrlToBytes(signatureBase64Url);
+    if (sigBytes.byteLength !== 64) return false;
+    const data = typeof message === "string" ? encoder.encode(message) : message;
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      keyCheck.normalizedJwk,
+      { name: "Ed25519" },
+      false,
+      ["verify"]
+    );
+    return await crypto.subtle.verify(
+      { name: "Ed25519" },
+      key,
+      toArrayBuffer(sigBytes),
+      toArrayBuffer(data)
+    );
+  } catch {
+    return false;
+  }
 }
 
 export function negotiateCryptoSuite(
@@ -293,18 +675,27 @@ export async function verifyMlDsa(
   signatureBase64Url: string
 ): Promise<boolean> {
   try {
+    if (!isMlDsaAlgorithm(algorithm)) return false;
     const data = typeof message === "string" ? encoder.encode(message) : message;
     const sig = base64UrlToBytes(signatureBase64Url);
+    if (!validateMlDsaSignatureBytes(algorithm, sig)) {
+      return false;
+    }
 
     if (isNoblePqHandle(publicKey)) {
+      if (publicKey.algorithm !== algorithm || publicKey.publicKey.byteLength !== ML_DSA_SPECS[algorithm].pk) {
+        return false;
+      }
       return NOBLE_ML_DSA[algorithm].verify(sig, data, publicKey.publicKey);
     }
 
     if (!(publicKey instanceof CryptoKey)) {
+      const validated = validateMlDsaPublicKeyJwk(algorithm, publicKey);
+      if (!validated.ok) return false;
       try {
         const key = await crypto.subtle.importKey(
           "jwk",
-          publicKey,
+          validated.normalizedJwk,
           { name: algorithm } as Parameters<SubtleCrypto["importKey"]>[2],
           false,
           ["verify"]
@@ -316,10 +707,7 @@ export async function verifyMlDsa(
           toArrayBuffer(data)
         );
       } catch {
-        const pubField = (publicKey as JsonWebKey & { pub?: string }).pub;
-        if (typeof pubField !== "string" || pubField.length === 0) return false;
-        const pubBytes = base64UrlToBytes(pubField);
-        return NOBLE_ML_DSA[algorithm].verify(sig, data, pubBytes);
+        return NOBLE_ML_DSA[algorithm].verify(sig, data, validated.pubBytes);
       }
     }
 

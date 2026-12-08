@@ -7,13 +7,7 @@
  */
 
 import { fetchNoRedirects } from "./safe-fetch";
-
-const ML_DSA_ALGS = new Set(["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] as const);
-type MlDsaAlg = "ML-DSA-44" | "ML-DSA-65" | "ML-DSA-87";
-
-function isMlDsaAlg(alg: string | undefined): alg is MlDsaAlg {
-  return typeof alg === "string" && (ML_DSA_ALGS as Set<string>).has(alg);
-}
+import { type MlDsaAlgorithm, isMlDsaAlgorithm, verifyMlDsa } from "./post-quantum";
 
 interface JwkKey extends JsonWebKey {
   kid?: string;
@@ -126,7 +120,10 @@ export async function verifyCloudflareAccessJwt(params: {
    * Set to `false` to enforce post-quantum ML-DSA-only verification.
    */
   allowLegacyRsa?: boolean;
-}): Promise<{ ok: true; subject: string } | { ok: false; status: 401 | 403 | 503; error: string }> {
+}): Promise<
+  | { ok: true; subject: string; alg: string; isPostQuantum: boolean }
+  | { ok: false; status: 401 | 403 | 503; error: string }
+> {
   const normalizedDomain = normalizeAccessTeamDomain(params.teamDomain);
   if (!normalizedDomain) {
     return { ok: false, status: 503, error: "Invalid Cloudflare Access team domain configuration." };
@@ -147,7 +144,7 @@ export async function verifyCloudflareAccessJwt(params: {
   }
 
   const allowLegacyRsa = params.allowLegacyRsa !== false;
-  const isPq = isMlDsaAlg(header.alg);
+  const isPq = isMlDsaAlgorithm(header.alg);
   const isLegacyRsa = header.alg === "RS256" && allowLegacyRsa;
   if ((!isPq && !isLegacyRsa) || !header.kid) {
     return { ok: false, status: 401, error: "Unsupported JWT algorithm or missing kid." };
@@ -209,10 +206,7 @@ export async function verifyCloudflareAccessJwt(params: {
     const signature = base64UrlToUint8Array(parts[2]);
     let valid: boolean;
     if (isPq) {
-      const importAlg = { name: header.alg } as Parameters<SubtleCrypto["importKey"]>[2];
-      const verifyAlg = { name: header.alg } as Parameters<SubtleCrypto["verify"]>[0];
-      const cryptoKey = await crypto.subtle.importKey("jwk", jwk, importAlg, false, ["verify"]);
-      valid = await crypto.subtle.verify(verifyAlg, cryptoKey, signature, signingInput);
+      valid = await verifyMlDsa(header.alg as MlDsaAlgorithm, jwk, signingInput, parts[2]);
     } else {
       const cryptoKey = await crypto.subtle.importKey(
         "jwk",
@@ -236,5 +230,5 @@ export async function verifyCloudflareAccessJwt(params: {
   }
 
   const subject = payload.email || payload.common_name || payload.sub || "cf-access-service";
-  return { ok: true, subject };
+  return { ok: true, subject, alg: header.alg!, isPostQuantum: isPq };
 }

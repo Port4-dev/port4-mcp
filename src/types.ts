@@ -45,6 +45,10 @@ export interface AppBindings
   POLICY_DEFAULT_DENY?: string;
   /** Optional verified external destination address to forward inbound joronimo@port4.dev / info@port4.dev mail to. */
   EMAIL_FORWARD_TO?: string;
+  /** Dedicated asymmetric ML-DSA / Hybrid / Ed25519 evidence signing key JSON (separate from JWT_SECRET and KMS keys). */
+  EVIDENCE_SIGNING_KEY_JSON?: string;
+  /** Set to "true" for emergency global suspension of all paid and free MCP executions. */
+  EMERGENCY_SUSPEND_ALL?: string;
 }
 
 export interface MeteringEvent {
@@ -125,6 +129,10 @@ export interface TenantRecord {
   cf_access_team_domain?: string | null;
   cf_access_aud?: string | null;
   webhook_url?: string | null;
+  default_policy_effect?: "allow" | "deny";
+  execution_suspended?: number;
+  suspended_reason?: string | null;
+  policy_version?: number;
   deleted_at?: string | null;
   created_at?: string;
   updated_at?: string;
@@ -161,6 +169,9 @@ export interface TenantRoutingRecord {
   cf_access_team_domain: string | null;
   cf_access_aud: string | null;
   webhook_url: string | null;
+  default_policy_effect?: "allow" | "deny";
+  execution_suspended?: number;
+  policy_version?: number;
   tools: ToolRecord[];
   cached_at: string;
 }
@@ -270,6 +281,7 @@ export interface X402SettlementReceipt {
   mode: "facilitator" | "sandbox";
   isPlatformFee: boolean;
   payTo: string;
+  pqVerified?: { alg: string; keyThumbprint: string };
 }
 
 export interface AppVariables {
@@ -294,6 +306,14 @@ export interface AppVariables {
     agentName: string;
     simulated: boolean;
     tag: "agent-browser-auth" | "agent-payer-auth";
+    alg?: string;
+    isPostQuantum?: boolean;
+  };
+  pqAuthContext?: {
+    verified: boolean;
+    method: "pq_payment" | "pq_tap" | "pq_access" | "pq_agent_key";
+    alg: string;
+    keyThumbprint?: string;
   };
 }
 

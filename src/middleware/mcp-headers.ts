@@ -194,14 +194,25 @@ export const mcpHeadersMiddleware: MiddlewareHandler<AppEnv> = async (c, next) =
         );
       }
     } else {
+      const isPqTap = tapOutcome.alg.startsWith("ml-dsa-");
       c.set("tapVerified", {
         keyId: tapOutcome.keyId,
         jkt: tapOutcome.jkt,
         agentId: tapOutcome.agentId,
         agentName: tapOutcome.agentName,
         simulated: tapOutcome.simulated,
-        tag: tapOutcome.tag
+        tag: tapOutcome.tag,
+        alg: tapOutcome.alg,
+        isPostQuantum: isPqTap
       });
+      if (isPqTap) {
+        c.set("pqAuthContext", {
+          verified: true,
+          method: "pq_tap",
+          alg: tapOutcome.alg.toUpperCase(),
+          keyThumbprint: tapOutcome.jkt
+        });
+      }
       c.header("X-Port4-Tap-Agent", tapOutcome.agentId || tapOutcome.keyId);
     }
   }
