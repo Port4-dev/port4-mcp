@@ -7,6 +7,9 @@ import type { AppEnv } from "../types";
 import { requireAuth, requireScope } from "./auth";
 import { probePostQuantumRuntime } from "../lib/health";
 import {
+  type HybridPublicKeyBundle,
+  type HybridSignatureEnvelope,
+  type MlDsaAlgorithm,
   CRYPTO_SUITES,
   SETTLEMENT_CRYPTO_PROFILES,
   generateHybridKemKeyPair,
@@ -14,13 +17,16 @@ import {
   generateMlDsaKeyPair,
   hybridOpenMessage,
   hybridSealMessage,
+  isMlDsaAlgorithm,
   negotiateCryptoSuite,
   signHybrid,
   signMlDsa,
+  validateEd25519PublicKeyJwk,
+  validateMlDsaPublicKeyJwk,
   verifyHybrid,
   verifyMlDsa
 } from "../lib/post-quantum";
-import { resolveEncryptionKeyRing, usdToAtomicUsdc } from "../lib/crypto";
+import { randomHex, resolveEncryptionKeyRing, usdToAtomicUsdc } from "../lib/crypto";
 import {
   GENESIS_AUDIT_HASH,
   type AuditChainEntry,
@@ -31,19 +37,29 @@ import {
   MAX_DELEGATION_DEPTH,
   type AgentDelegationRecord,
   type AgentIdentityRecord,
+  buildDelegationCanonicalPayload,
+  buildEnrollmentChallengeMessage,
   computeAgentKeyThumbprint,
   intersectToolAllowlists,
   parseAllowedTools,
   signDelegationHmac,
+  verifyAgentProofOfPossession,
   verifyD1DelegationForCall
 } from "../lib/agent-identity";
 import {
   appendFinancialLedgerEvent,
   reconcileFinancialLedger
 } from "../lib/financial-ledger";
+import { sumAtomicStrings } from "../lib/money";
+import { isValidWalletForNetwork } from "../lib/networks";
 import { evaluateAgentRisk } from "../lib/risk-engine";
-import { evaluateZeroTrustPolicy, type PolicyRuleRecord } from "../lib/policy-engine";
+import {
+  evaluateZeroTrustPolicy,
+  type PolicyRuleRecord,
+  validatePolicyConditionsObject
+} from "../lib/policy-engine";
 import { emitSecurityEvent } from "../lib/security-events";
+import { invalidateTenantKv, syncTenantToKv } from "../lib/kv-sync";
 
 export const enterpriseRoutes = new Hono<AppEnv>();
 
@@ -322,6 +338,8 @@ enterpriseRoutes.post("/agents", requireAuth, requireScope("tenant:write"), asyn
     maxDailySpendUsd?: string;
     maxPerCallUsd?: string;
     allowedTools?: string[];
+    allowWildcardTools?: boolean;
+    expiresInSeconds?: number;
   };
   try {
     body = await c.req.json();
@@ -350,6 +368,50 @@ enterpriseRoutes.post("/agents", requireAuth, requireScope("tenant:write"), asyn
     return c.json({ error: "post_quantum_key_required" }, 400);
   }
 
+  // Strictly validate key format, algorithm binding & NIST FIPS 204 byte lengths
+  let normalizedPubJwk: JsonWebKey;
+  let normalizedPqJwk: JsonWebKey | null = null;
+  if (isMlDsaAlgorithm(keyAlgorithm)) {
+    const check = validateMlDsaPublicKeyJwk(keyAlgorithm, body.publicKeyJwk);
+    if (!check.ok) {
+      return c.json({ error: check.error }, 400);
+    }
+    normalizedPubJwk = check.normalizedJwk;
+  } else if (keyAlgorithm === "Ed25519") {
+    const check = validateEd25519PublicKeyJwk(body.publicKeyJwk);
+    if (!check.ok) {
+      return c.json({ error: check.error }, 400);
+    }
+    normalizedPubJwk = check.normalizedJwk;
+  } else {
+    // hybrid-ed25519-ml-dsa-65 requires BOTH valid Ed25519 key AND valid ML-DSA-65 key
+    const edCheck = validateEd25519PublicKeyJwk(body.publicKeyJwk);
+    if (!edCheck.ok) {
+      return c.json({ error: edCheck.error }, 400);
+    }
+    const pqCheck = validateMlDsaPublicKeyJwk("ML-DSA-65", body.pqPublicKeyJwk);
+    if (!pqCheck.ok) {
+      return c.json({ error: `hybrid_requires_valid_pq_key:${pqCheck.error}` }, 400);
+    }
+    normalizedPubJwk = edCheck.normalizedJwk;
+    normalizedPqJwk = pqCheck.normalizedJwk;
+  }
+
+  // Enforce least-privilege tool allowlist default (`[]`), blocking implicit wildcard `["*"]`
+  let requestedTools = Array.isArray(body.allowedTools)
+    ? body.allowedTools.filter((t): t is string => typeof t === "string" && t.trim().length > 0).map((t) => t.trim())
+    : [];
+  if (requestedTools.includes("*") && body.allowWildcardTools !== true) {
+    return c.json(
+      {
+        error: "wildcard_tools_requires_explicit_override",
+        message: "Wildcard allowedTools ['*'] requires explicit allowWildcardTools=true administrative authorization."
+      },
+      400
+    );
+  }
+  const allowedToolsJson = JSON.stringify([...new Set(requestedTools)]);
+
   let maxDailyAtomic: string;
   let maxPerCallAtomic: string;
   try {
@@ -360,38 +422,67 @@ enterpriseRoutes.post("/agents", requireAuth, requireScope("tenant:write"), asyn
   }
 
   const id = `agt_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
-  const thumbprint = await computeAgentKeyThumbprint(body.publicKeyJwk);
-  const allowedToolsJson = JSON.stringify(
-    Array.isArray(body.allowedTools) && body.allowedTools.length > 0 ? body.allowedTools : ["*"]
-  );
+  const thumbprint = await computeAgentKeyThumbprint(normalizedPubJwk);
+  const expiresAt =
+    typeof body.expiresInSeconds === "number" && body.expiresInSeconds > 0
+      ? new Date(Date.now() + Math.min(86400 * 365 * 2, body.expiresInSeconds) * 1000).toISOString()
+      : null;
 
-  await c.env.DB.prepare(
-    `INSERT INTO agent_identities
-     (id, tenant_id, user_id, name, description, key_algorithm, public_key_jwk, pq_public_key_jwk, key_thumbprint, status, risk_score, max_daily_spend_atomic, max_per_call_atomic, allowed_tools_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'active', 0, ?, ?, ?)`
-  )
-    .bind(
+  const challengeId = `chl_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const challengeNonce = randomHex(24);
+  const challengeExpiresAt = new Date(Date.now() + 300_000).toISOString();
+  const challengeMessage = buildEnrollmentChallengeMessage({
+    tenantId: tenant.id,
+    agentId: id,
+    keyAlgorithm,
+    keyThumbprint: thumbprint,
+    nonce: challengeNonce,
+    expiresAt: challengeExpiresAt
+  });
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO agent_identities
+       (id, tenant_id, user_id, name, description, key_algorithm, public_key_jwk, pq_public_key_jwk,
+        key_thumbprint, status, risk_score, max_daily_spend_atomic, max_per_call_atomic,
+        allowed_tools_json, expires_at, key_version)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_enrollment', 0, ?, ?, ?, ?, 1)`
+    ).bind(
       id,
       tenant.id,
       user.id,
       body.name.trim(),
       (body.description ?? "").trim(),
       keyAlgorithm,
-      JSON.stringify(body.publicKeyJwk),
-      body.pqPublicKeyJwk ? JSON.stringify(body.pqPublicKeyJwk) : null,
+      JSON.stringify(normalizedPubJwk),
+      normalizedPqJwk ? JSON.stringify(normalizedPqJwk) : null,
       thumbprint,
       maxDailyAtomic,
       maxPerCallAtomic,
-      allowedToolsJson
+      allowedToolsJson,
+      expiresAt
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO agent_enrollment_challenges
+       (id, tenant_id, agent_id, challenge_nonce, expected_alg, public_key_jwk, pq_public_key_jwk, status, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    ).bind(
+      challengeId,
+      tenant.id,
+      id,
+      challengeNonce,
+      keyAlgorithm,
+      JSON.stringify(normalizedPubJwk),
+      normalizedPqJwk ? JSON.stringify(normalizedPqJwk) : null,
+      challengeExpiresAt
     )
-    .run();
+  ]);
 
-  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "agent.registered", user.login, tenant.id, {
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "agent.enrollment_initiated", user.login, tenant.id, {
     agentId: id,
     keyAlgorithm,
     thumbprint,
-    maxDailyAtomic,
-    maxPerCallAtomic
+    allowedTools: requestedTools
   });
 
   return c.json(
@@ -403,13 +494,355 @@ enterpriseRoutes.post("/agents", requireAuth, requireScope("tenant:write"), asyn
         name: body.name.trim(),
         keyAlgorithm,
         keyThumbprint: thumbprint,
-        status: "active",
+        status: "pending_enrollment",
+        allowedTools: requestedTools,
         maxDailySpendAtomic: maxDailyAtomic,
-        maxPerCallAtomic: maxPerCallAtomic
+        maxPerCallAtomic: maxPerCallAtomic,
+        expiresAt,
+        keyVersion: 1
+      },
+      enrollmentChallenge: {
+        challengeId,
+        nonce: challengeNonce,
+        expiresAt: challengeExpiresAt,
+        expectedAlg: keyAlgorithm,
+        challengeMessage
       }
     },
     201
   );
+});
+
+enterpriseRoutes.post(
+  "/agents/:id/verify-enrollment",
+  requireAuth,
+  requireScope("tenant:write"),
+  async (c) => {
+    const user = c.get("user")!;
+    const agentId = c.req.param("id");
+    let body: {
+      challengeNonce?: string;
+      signature?: string;
+      hybridEnvelope?: HybridSignatureEnvelope;
+    };
+    try {
+      body = await c.req.json();
+    } catch {
+      return c.json({ error: "invalid_json" }, 400);
+    }
+
+    if (!body.challengeNonce || (!body.signature && !body.hybridEnvelope)) {
+      return c.json({ error: "missing_pop_proof" }, 400);
+    }
+
+    const agent = await c.env.DB.prepare("SELECT * FROM agent_identities WHERE id = ? LIMIT 1")
+      .bind(agentId)
+      .first<AgentIdentityRecord>();
+    if (!agent) return c.json({ error: "agent_not_found" }, 404);
+
+    const tenant = await assertTenantOwnership(c.env.DB, agent.tenant_id, user.id, user.is_admin);
+    if (!tenant) return c.json({ error: "forbidden" }, 403);
+
+    const challenge = await c.env.DB.prepare(
+      `SELECT id, tenant_id, agent_id, challenge_nonce, expected_alg, public_key_jwk, pq_public_key_jwk, status, expires_at
+       FROM agent_enrollment_challenges
+       WHERE agent_id = ? AND tenant_id = ? AND challenge_nonce = ?
+       LIMIT 1`
+    )
+      .bind(agent.id, tenant.id, body.challengeNonce.trim())
+      .first<{
+        id: string;
+        tenant_id: string;
+        agent_id: string;
+        challenge_nonce: string;
+        expected_alg: string;
+        public_key_jwk: string;
+        pq_public_key_jwk: string | null;
+        status: string;
+        expires_at: string;
+      }>();
+
+    if (!challenge) {
+      return c.json({ error: "enrollment_challenge_not_found" }, 404);
+    }
+    if (challenge.status !== "pending") {
+      return c.json({ error: "enrollment_challenge_already_used" }, 409);
+    }
+    if (Date.parse(challenge.expires_at) <= Date.now()) {
+      return c.json({ error: "enrollment_challenge_expired" }, 410);
+    }
+
+    const pubJwk = JSON.parse(challenge.public_key_jwk) as JsonWebKey;
+    const pqJwk = challenge.pq_public_key_jwk
+      ? (JSON.parse(challenge.pq_public_key_jwk) as JsonWebKey)
+      : null;
+    const challengeThumbprint = await computeAgentKeyThumbprint(pubJwk);
+    const challengeMessage = buildEnrollmentChallengeMessage({
+      tenantId: tenant.id,
+      agentId: agent.id,
+      keyAlgorithm: challenge.expected_alg,
+      keyThumbprint: challengeThumbprint,
+      nonce: challenge.challenge_nonce,
+      expiresAt: challenge.expires_at
+    });
+
+    const pop = await verifyAgentProofOfPossession({
+      keyAlgorithm: challenge.expected_alg,
+      publicKeyJwk: pubJwk,
+      pqPublicKeyJwk: pqJwk,
+      challengeMessage,
+      signature: body.signature ?? "",
+      hybridEnvelope: body.hybridEnvelope ?? null
+    });
+
+    if (!pop.ok) {
+      emitSecurityEvent({
+        event: "crypto.verification_failed",
+        severity: "high",
+        tenantId: tenant.id,
+        actor: user.login,
+        reason: pop.error,
+        metadata: { agentId: agent.id, phase: "enrollment_pop" }
+      });
+      return c.json({ error: pop.error }, 403);
+    }
+
+    const nowIso = new Date().toISOString();
+    const markRes = await c.env.DB.prepare(
+      "UPDATE agent_enrollment_challenges SET status = 'used', used_at = ? WHERE id = ? AND status = 'pending'"
+    )
+      .bind(nowIso, challenge.id)
+      .run();
+
+    if ((markRes.meta?.changes ?? 0) === 0) {
+      return c.json({ error: "enrollment_challenge_already_used" }, 409);
+    }
+
+    await c.env.DB.prepare(
+      "UPDATE agent_identities SET status = 'active', pop_verified_at = ? WHERE id = ?"
+    )
+      .bind(nowIso, agent.id)
+      .run();
+
+    await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "agent.activated", user.login, tenant.id, {
+      agentId: agent.id,
+      keyAlgorithm: agent.key_algorithm,
+      popVerifiedAt: nowIso
+    });
+
+    return c.json({
+      ok: true,
+      agentId: agent.id,
+      status: "active",
+      popVerifiedAt: nowIso
+    });
+  }
+);
+
+enterpriseRoutes.post("/agents/:id/suspend", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const agentId = c.req.param("id");
+  const agent = await c.env.DB.prepare("SELECT * FROM agent_identities WHERE id = ? LIMIT 1")
+    .bind(agentId)
+    .first<AgentIdentityRecord>();
+  if (!agent) return c.json({ error: "agent_not_found" }, 404);
+  const tenant = await assertTenantOwnership(c.env.DB, agent.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+
+  await c.env.DB.prepare("UPDATE agent_identities SET status = 'suspended' WHERE id = ?")
+    .bind(agentId)
+    .run();
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "agent.suspended", user.login, tenant.id, { agentId });
+  return c.json({ ok: true, agentId, status: "suspended" });
+});
+
+enterpriseRoutes.post("/agents/:id/rotate-key", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const agentId = c.req.param("id");
+  let body: {
+    keyAlgorithm?: string;
+    newPublicKeyJwk?: JsonWebKey;
+    newPqPublicKeyJwk?: JsonWebKey;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  const agent = await c.env.DB.prepare("SELECT * FROM agent_identities WHERE id = ? LIMIT 1")
+    .bind(agentId)
+    .first<AgentIdentityRecord>();
+  if (!agent) return c.json({ error: "agent_not_found" }, 404);
+  const tenant = await assertTenantOwnership(c.env.DB, agent.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+  if (agent.status === "revoked") return c.json({ error: "agent_revoked" }, 400);
+
+  const keyAlgorithm = body.keyAlgorithm ?? agent.key_algorithm;
+  if (c.env.POST_QUANTUM_ONLY === "true" && keyAlgorithm === "Ed25519") {
+    return c.json({ error: "post_quantum_key_required" }, 400);
+  }
+  let normalizedPub: JsonWebKey;
+  let normalizedPq: JsonWebKey | null = null;
+  if (isMlDsaAlgorithm(keyAlgorithm)) {
+    const chk = validateMlDsaPublicKeyJwk(keyAlgorithm, body.newPublicKeyJwk);
+    if (!chk.ok) return c.json({ error: chk.error }, 400);
+    normalizedPub = chk.normalizedJwk;
+  } else if (keyAlgorithm === "Ed25519") {
+    const chk = validateEd25519PublicKeyJwk(body.newPublicKeyJwk);
+    if (!chk.ok) return c.json({ error: chk.error }, 400);
+    normalizedPub = chk.normalizedJwk;
+  } else if (keyAlgorithm === "hybrid-ed25519-ml-dsa-65") {
+    const edChk = validateEd25519PublicKeyJwk(body.newPublicKeyJwk);
+    if (!edChk.ok) return c.json({ error: edChk.error }, 400);
+    const pqChk = validateMlDsaPublicKeyJwk("ML-DSA-65", body.newPqPublicKeyJwk);
+    if (!pqChk.ok) return c.json({ error: pqChk.error }, 400);
+    normalizedPub = edChk.normalizedJwk;
+    normalizedPq = pqChk.normalizedJwk;
+  } else {
+    return c.json({ error: "unsupported_key_algorithm" }, 400);
+  }
+
+  const thumbprint = await computeAgentKeyThumbprint(normalizedPub);
+  const challengeId = `chl_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const challengeNonce = randomHex(24);
+  const expiresAt = new Date(Date.now() + 300_000).toISOString();
+  const challengeMessage = buildEnrollmentChallengeMessage({
+    tenantId: tenant.id,
+    agentId: agent.id,
+    keyAlgorithm,
+    keyThumbprint: thumbprint,
+    nonce: challengeNonce,
+    expiresAt
+  });
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE agent_identities
+       SET status = 'key_rotation_pending', pending_public_key_jwk = ?, pending_pq_public_key_jwk = ?
+       WHERE id = ?`
+    ).bind(JSON.stringify(normalizedPub), normalizedPq ? JSON.stringify(normalizedPq) : null, agent.id),
+    c.env.DB.prepare(
+      `INSERT INTO agent_enrollment_challenges
+       (id, tenant_id, agent_id, challenge_nonce, expected_alg, public_key_jwk, pq_public_key_jwk, status, expires_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+    ).bind(
+      challengeId,
+      tenant.id,
+      agent.id,
+      challengeNonce,
+      keyAlgorithm,
+      JSON.stringify(normalizedPub),
+      normalizedPq ? JSON.stringify(normalizedPq) : null,
+      expiresAt
+    )
+  ]);
+
+  return c.json({
+    ok: true,
+    agentId: agent.id,
+    status: "key_rotation_pending",
+    rotationChallenge: { challengeId, nonce: challengeNonce, expiresAt, expectedAlg: keyAlgorithm, challengeMessage }
+  });
+});
+
+enterpriseRoutes.post("/agents/:id/complete-rotation", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const agentId = c.req.param("id");
+  let body: { challengeNonce?: string; signature?: string; hybridEnvelope?: HybridSignatureEnvelope };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  if (!body.challengeNonce) return c.json({ error: "missing_challenge_nonce" }, 400);
+
+  const agent = await c.env.DB.prepare("SELECT * FROM agent_identities WHERE id = ? LIMIT 1")
+    .bind(agentId)
+    .first<AgentIdentityRecord>();
+  if (!agent) return c.json({ error: "agent_not_found" }, 404);
+  const tenant = await assertTenantOwnership(c.env.DB, agent.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+
+  const challenge = await c.env.DB.prepare(
+    `SELECT * FROM agent_enrollment_challenges
+     WHERE agent_id = ? AND tenant_id = ? AND challenge_nonce = ? AND status = 'pending' LIMIT 1`
+  )
+    .bind(agent.id, tenant.id, body.challengeNonce.trim())
+    .first<{
+      id: string;
+      challenge_nonce: string;
+      expected_alg: string;
+      public_key_jwk: string;
+      pq_public_key_jwk: string | null;
+      expires_at: string;
+    }>();
+  if (!challenge) return c.json({ error: "rotation_challenge_not_found" }, 404);
+  if (Date.parse(challenge.expires_at) <= Date.now()) return c.json({ error: "rotation_challenge_expired" }, 410);
+
+  const pubJwk = JSON.parse(challenge.public_key_jwk) as JsonWebKey;
+  const pqJwk = challenge.pq_public_key_jwk ? (JSON.parse(challenge.pq_public_key_jwk) as JsonWebKey) : null;
+  const thumbprint = await computeAgentKeyThumbprint(pubJwk);
+  const msg = buildEnrollmentChallengeMessage({
+    tenantId: tenant.id,
+    agentId: agent.id,
+    keyAlgorithm: challenge.expected_alg,
+    keyThumbprint: thumbprint,
+    nonce: challenge.challenge_nonce,
+    expiresAt: challenge.expires_at
+  });
+
+  const pop = await verifyAgentProofOfPossession({
+    keyAlgorithm: challenge.expected_alg,
+    publicKeyJwk: pubJwk,
+    pqPublicKeyJwk: pqJwk,
+    challengeMessage: msg,
+    signature: body.signature ?? "",
+    hybridEnvelope: body.hybridEnvelope ?? null
+  });
+  if (!pop.ok) return c.json({ error: pop.error }, 403);
+
+  const nowIso = new Date().toISOString();
+  const nextVersion = Number(agent.key_version ?? 1) + 1;
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      "UPDATE agent_enrollment_challenges SET status = 'used', used_at = ? WHERE id = ? AND status = 'pending'"
+    ).bind(nowIso, challenge.id),
+    c.env.DB.prepare(
+      `UPDATE agent_identities
+       SET key_algorithm = ?, public_key_jwk = ?, pq_public_key_jwk = ?, key_thumbprint = ?,
+           pending_public_key_jwk = NULL, pending_pq_public_key_jwk = NULL,
+           status = 'active', key_version = ?, rotated_at = ?, pop_verified_at = ?
+       WHERE id = ?`
+    ).bind(
+      challenge.expected_alg,
+      challenge.public_key_jwk,
+      challenge.pq_public_key_jwk,
+      thumbprint,
+      nextVersion,
+      nowIso,
+      nowIso,
+      agent.id
+    ),
+    c.env.DB.prepare(
+      `UPDATE agent_delegations
+       SET status = 'revoked', revoked_at = ?
+       WHERE parent_agent_id = ? AND status = 'active' AND COALESCE(parent_key_version, 1) < ?`
+    ).bind(nowIso, agent.id, nextVersion)
+  ]);
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "agent.key_rotated", user.login, tenant.id, {
+    agentId: agent.id,
+    keyVersion: nextVersion,
+    thumbprint
+  });
+
+  return c.json({
+    ok: true,
+    agentId: agent.id,
+    status: "active",
+    keyVersion: nextVersion,
+    keyThumbprint: thumbprint
+  });
 });
 
 enterpriseRoutes.post("/agents/:id/revoke", requireAuth, requireScope("tenant:write"), async (c) => {
@@ -471,9 +904,16 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
     delegateAgentId?: string;
     parentDelegationId?: string;
     allowedTools?: string[];
+    allowedNetworks?: string[];
+    allowedAssets?: string[];
     maxSpendUsd?: string;
     maxPerCallUsd?: string;
     expiresInSeconds?: number;
+    signatureAlg?: string;
+    parentSignature?: string;
+    delegationId?: string;
+    nonce?: string;
+    expiresAt?: string;
   };
   try {
     body = await c.req.json();
@@ -508,30 +948,65 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
   }
 
   let depth = 1;
-  let effectiveParentTools = parseAllowedTools(parentAgent.allowed_tools_json);
+  let effectiveParentTools = intersectToolAllowlists(
+    parseAllowedTools(parentAgent.allowed_tools_json),
+    parseAllowedTools(delegateAgent.allowed_tools_json)
+  );
   let maxAllowedBudget = BigInt(parentAgent.max_daily_spend_atomic);
+  let inheritedNetworks: string[] | null = null;
+  let inheritedAssets: string[] | null = null;
 
   if (body.parentDelegationId) {
-    const parentDel = await c.env.DB.prepare(
-      "SELECT * FROM agent_delegations WHERE id = ? AND tenant_id = ? AND status = 'active' LIMIT 1"
-    )
-      .bind(body.parentDelegationId, tenant.id)
-      .first<AgentDelegationRecord>();
-    if (!parentDel) {
+    const seenAncestors = new Set<string>();
+    const agentInChain = new Set<string>([delegateAgent.id]);
+    let walkId: string | null = body.parentDelegationId;
+    let directParentDel: AgentDelegationRecord | null = null;
+
+    while (walkId && seenAncestors.size <= MAX_DELEGATION_DEPTH + 1) {
+      if (seenAncestors.has(walkId)) {
+        return c.json({ error: "delegation_cycle_detected" }, 400);
+      }
+      seenAncestors.add(walkId);
+      const anc: AgentDelegationRecord | null = await c.env.DB.prepare(
+        "SELECT * FROM agent_delegations WHERE id = ? AND tenant_id = ? AND status = 'active' LIMIT 1"
+      )
+        .bind(walkId, tenant.id)
+        .first<AgentDelegationRecord>();
+      if (!anc) return c.json({ error: "parent_delegation_not_active" }, 400);
+      if (!directParentDel) {
+        directParentDel = anc;
+        if (anc.delegate_agent_id !== parentAgent.id) {
+          return c.json({ error: "parent_delegation_agent_mismatch" }, 400);
+        }
+      }
+      if (agentInChain.has(anc.parent_agent_id)) {
+        return c.json({ error: "delegation_agent_cycle_detected" }, 400);
+      }
+      agentInChain.add(anc.parent_agent_id);
+      walkId = anc.parent_delegation_id;
+    }
+
+    if (!directParentDel) {
       return c.json({ error: "parent_delegation_not_active" }, 400);
     }
-    depth = parentDel.depth + 1;
+    depth = directParentDel.depth + 1;
     if (depth > MAX_DELEGATION_DEPTH) {
       return c.json({ error: "delegation_depth_exceeded", maxDepth: MAX_DELEGATION_DEPTH }, 400);
     }
     effectiveParentTools = intersectToolAllowlists(
       effectiveParentTools,
-      parseAllowedTools(parentDel.allowed_tools_json)
+      parseAllowedTools(directParentDel.allowed_tools_json)
     );
     const parentRemaining =
-      BigInt(parentDel.max_spend_atomic) - BigInt(parentDel.spent_atomic);
+      BigInt(directParentDel.max_spend_atomic) - BigInt(directParentDel.spent_atomic);
     if (parentRemaining < maxAllowedBudget) {
       maxAllowedBudget = parentRemaining;
+    }
+    if (directParentDel.allowed_networks_json) {
+      inheritedNetworks = JSON.parse(directParentDel.allowed_networks_json) as string[];
+    }
+    if (directParentDel.allowed_assets_json) {
+      inheritedAssets = JSON.parse(directParentDel.allowed_assets_json) as string[];
     }
   }
 
@@ -553,20 +1028,55 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
       400
     );
   }
+  const minAgentPerCallCap =
+    BigInt(parentAgent.max_per_call_atomic) < BigInt(delegateAgent.max_per_call_atomic)
+      ? BigInt(parentAgent.max_per_call_atomic)
+      : BigInt(delegateAgent.max_per_call_atomic);
+  if (BigInt(maxPerCallAtomic) > minAgentPerCallCap) {
+    maxPerCallAtomic = minAgentPerCallCap.toString();
+  }
 
-  const requestedTools =
-    Array.isArray(body.allowedTools) && body.allowedTools.length > 0 ? body.allowedTools : ["*"];
+  const requestedTools = Array.isArray(body.allowedTools) ? body.allowedTools : [];
+  if (requestedTools.length === 0) {
+    return c.json({ error: "delegation_requires_explicit_allowed_tools" }, 400);
+  }
   const intersectedTools = intersectToolAllowlists(effectiveParentTools, requestedTools);
   if (intersectedTools.length === 0) {
     return c.json({ error: "delegation_tool_intersection_empty" }, 400);
   }
 
-  const ttlSec = Math.min(86400 * 30, Math.max(60, Number(body.expiresInSeconds ?? 86400)));
-  const expiresAt = new Date(Date.now() + ttlSec * 1000).toISOString();
-  const id = `del_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
-  const allowedToolsJson = JSON.stringify(intersectedTools);
+  const requestedNetworks = Array.isArray(body.allowedNetworks) ? body.allowedNetworks : null;
+  const effectiveNetworks =
+    inheritedNetworks && requestedNetworks
+      ? requestedNetworks.filter((n) => inheritedNetworks!.includes(n))
+      : requestedNetworks ?? inheritedNetworks;
+  const requestedAssets = Array.isArray(body.allowedAssets) ? body.allowedAssets : null;
+  const effectiveAssets =
+    inheritedAssets && requestedAssets
+      ? requestedAssets.filter((a) => inheritedAssets!.includes(a))
+      : requestedAssets ?? inheritedAssets;
 
-  const signature = await signDelegationHmac(c.env.JWT_SECRET, {
+  const ttlSec = Math.min(86400 * 30, Math.max(60, Number(body.expiresInSeconds ?? 86400)));
+  const expiresAt = body.expiresAt ?? new Date(Date.now() + ttlSec * 1000).toISOString();
+  const id = body.delegationId?.trim() || `del_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const nonce = body.nonce?.trim() || randomHex(16);
+  const parentKeyVersion = Number(parentAgent.key_version ?? 1);
+  const allowedToolsJson = JSON.stringify(intersectedTools);
+  const allowedNetworksJson = effectiveNetworks ? JSON.stringify(effectiveNetworks) : null;
+  const allowedAssetsJson = effectiveAssets ? JSON.stringify(effectiveAssets) : null;
+
+  const requestedSigAlg = body.signatureAlg?.trim() || (c.env.POST_QUANTUM_ONLY === "true" ? parentAgent.key_algorithm : "HMAC-SHA256");
+  if (c.env.POST_QUANTUM_ONLY === "true" && requestedSigAlg === "HMAC-SHA256") {
+    return c.json(
+      {
+        error: "post_quantum_delegation_signature_required",
+        message: "POST_QUANTUM_ONLY forbids HMAC-SHA256 delegations; provide parentSignature signed with ML-DSA or hybrid-ed25519-ml-dsa-65."
+      },
+      400
+    );
+  }
+
+  const canonical = buildDelegationCanonicalPayload({
     id,
     tenantId: tenant.id,
     parentAgentId: parentAgent.id,
@@ -576,13 +1086,71 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
     maxSpendAtomic,
     maxPerCallAtomic,
     depth,
-    expiresAt
+    expiresAt,
+    nonce,
+    allowedNetworksJson,
+    allowedAssetsJson,
+    parentKeyVersion
   });
+
+  let signature: string;
+  if (requestedSigAlg === "HMAC-SHA256") {
+    signature = await signDelegationHmac(c.env.JWT_SECRET, {
+      id,
+      tenantId: tenant.id,
+      parentAgentId: parentAgent.id,
+      delegateAgentId: delegateAgent.id,
+      parentDelegationId: body.parentDelegationId ?? null,
+      allowedToolsJson,
+      maxSpendAtomic,
+      maxPerCallAtomic,
+      depth,
+      expiresAt,
+      nonce,
+      allowedNetworksJson,
+      allowedAssetsJson,
+      parentKeyVersion
+    });
+  } else if (isMlDsaAlgorithm(requestedSigAlg)) {
+    if (!body.parentSignature) {
+      return c.json({ error: "missing_parent_pq_delegation_signature" }, 400);
+    }
+    const pubJwk = JSON.parse(parentAgent.pq_public_key_jwk || parentAgent.public_key_jwk) as JsonWebKey;
+    const ok = await verifyMlDsa(requestedSigAlg as MlDsaAlgorithm, pubJwk, canonical, body.parentSignature);
+    if (!ok) {
+      return c.json({ error: "invalid_parent_pq_delegation_signature" }, 403);
+    }
+    signature = body.parentSignature;
+  } else if (requestedSigAlg === "hybrid-ed25519-ml-dsa-65" && parentAgent.pq_public_key_jwk) {
+    if (!body.parentSignature) {
+      return c.json({ error: "missing_parent_hybrid_delegation_signature" }, 400);
+    }
+    const edJwk = JSON.parse(parentAgent.public_key_jwk) as JsonWebKey;
+    const pqJwk = JSON.parse(parentAgent.pq_public_key_jwk) as JsonWebKey;
+    const env = JSON.parse(body.parentSignature) as HybridSignatureEnvelope;
+    const bundle: HybridPublicKeyBundle = {
+      suite: "pq-hybrid-v1",
+      mlDsaAlg: "ML-DSA-65",
+      classicalPublicJwk: edJwk,
+      pqPublicJwk: pqJwk,
+      thumbprint: env.keyThumbprint
+    };
+    const hybridRes = await verifyHybrid(bundle, canonical, env, "port4-delegation");
+    if (!hybridRes.ok) {
+      return c.json({ error: "invalid_parent_hybrid_delegation_signature" }, 403);
+    }
+    signature = body.parentSignature;
+  } else {
+    return c.json({ error: "unsupported_delegation_signature_algorithm" }, 400);
+  }
 
   await c.env.DB.prepare(
     `INSERT INTO agent_delegations
-     (id, tenant_id, parent_agent_id, delegate_agent_id, parent_delegation_id, allowed_tools_json, max_spend_atomic, spent_atomic, max_per_call_atomic, depth, expires_at, status, delegation_signature, signature_alg)
-     VALUES (?, ?, ?, ?, ?, ?, ?, '0', ?, ?, ?, 'active', ?, 'HMAC-SHA256')`
+     (id, tenant_id, parent_agent_id, delegate_agent_id, parent_delegation_id, allowed_tools_json,
+      max_spend_atomic, spent_atomic, max_per_call_atomic, depth, expires_at, status,
+      delegation_signature, signature_alg, nonce, allowed_networks_json, allowed_assets_json,
+      parent_key_version, version)
+     VALUES (?, ?, ?, ?, ?, ?, ?, '0', ?, ?, ?, 'active', ?, ?, ?, ?, ?, ?, 1)`
   )
     .bind(
       id,
@@ -595,7 +1163,12 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
       maxPerCallAtomic,
       depth,
       expiresAt,
-      signature
+      signature,
+      requestedSigAlg,
+      nonce,
+      allowedNetworksJson,
+      allowedAssetsJson,
+      parentKeyVersion
     )
     .run();
 
@@ -609,6 +1182,7 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
       delegationId: id,
       parentAgentId: parentAgent.id,
       delegateAgentId: delegateAgent.id,
+      signatureAlg: requestedSigAlg,
       maxSpendAtomic,
       allowedTools: intersectedTools,
       depth,
@@ -627,6 +1201,8 @@ enterpriseRoutes.post("/delegations", requireAuth, requireScope("tenant:write"),
         allowedTools: intersectedTools,
         maxSpendAtomic,
         maxPerCallAtomic,
+        signatureAlg: requestedSigAlg,
+        nonce,
         depth,
         expiresAt,
         status: "active"
@@ -690,11 +1266,32 @@ enterpriseRoutes.post(
     if (!tenant) return c.json({ error: "forbidden" }, 403);
 
     const nowIso = new Date().toISOString();
-    await c.env.DB.prepare(
-      "UPDATE agent_delegations SET status = 'revoked', revoked_at = ? WHERE id = ?"
-    )
-      .bind(nowIso, delegationId)
-      .run();
+    // BFS cascade revoke this delegation and all active descendants
+    const toRevoke = [delegationId];
+    const visited = new Set<string>([delegationId]);
+    let idx = 0;
+    while (idx < toRevoke.length && toRevoke.length < 200) {
+      const parentId = toRevoke[idx++];
+      const kids = await c.env.DB.prepare(
+        "SELECT id FROM agent_delegations WHERE parent_delegation_id = ? AND tenant_id = ? AND status = 'active'"
+      )
+        .bind(parentId, tenant.id)
+        .all<{ id: string }>();
+      for (const kid of kids.results ?? []) {
+        if (!visited.has(kid.id)) {
+          visited.add(kid.id);
+          toRevoke.push(kid.id);
+        }
+      }
+    }
+
+    await c.env.DB.batch(
+      toRevoke.map((rid) =>
+        c.env.DB.prepare(
+          "UPDATE agent_delegations SET status = 'revoked', revoked_at = ? WHERE id = ?"
+        ).bind(nowIso, rid)
+      )
+    );
 
     await appendAuditEvidence(
       c.env.DB,
@@ -702,10 +1299,10 @@ enterpriseRoutes.post(
       "delegation.revoked",
       user.login,
       tenant.id,
-      { delegationId }
+      { delegationId, cascadedCount: toRevoke.length - 1, revokedIds: toRevoke }
     );
 
-    return c.json({ ok: true, delegationId, status: "revoked", revokedAt: nowIso });
+    return c.json({ ok: true, delegationId, status: "revoked", revokedAt: nowIso, revokedIds: toRevoke });
   }
 );
 
@@ -751,28 +1348,386 @@ enterpriseRoutes.post("/policies", requireAuth, requireScope("tenant:write"), as
   ) {
     return c.json({ error: "invalid_policy_payload" }, 400);
   }
+  const condValidation = validatePolicyConditionsObject(body.conditions ?? {});
+  if (!condValidation.ok) {
+    return c.json({ error: "invalid_policy_conditions", message: condValidation.error }, 400);
+  }
   const tenant = await assertTenantOwnership(c.env.DB, body.tenantId, user.id, user.is_admin);
   if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
 
   const id = `pol_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const histId = `ph_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   const priority = Number.isInteger(body.priority) ? Number(body.priority) : 100;
-  const conditionsJson = JSON.stringify(body.conditions ?? {});
+  const conditionsJson = JSON.stringify(condValidation.value);
 
-  await c.env.DB.prepare(
-    `INSERT INTO policy_rules (id, tenant_id, name, effect, priority, conditions_json, is_active)
-     VALUES (?, ?, ?, ?, ?, ?, 1)`
-  )
-    .bind(id, tenant.id, body.name.trim(), body.effect, priority, conditionsJson)
-    .run();
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `INSERT INTO policy_rules (id, tenant_id, name, effect, priority, conditions_json, is_active, version, updated_by)
+       VALUES (?, ?, ?, ?, ?, ?, 1, 1, ?)`
+    ).bind(id, tenant.id, body.name.trim(), body.effect, priority, conditionsJson, user.login),
+    c.env.DB.prepare(
+      `INSERT INTO policy_rule_history
+       (id, policy_id, tenant_id, version, action, name, effect, priority, conditions_json, is_active, changed_by)
+       VALUES (?, ?, ?, 1, 'created', ?, ?, ?, ?, 1, ?)`
+    ).bind(histId, id, tenant.id, body.name.trim(), body.effect, priority, conditionsJson, user.login),
+    c.env.DB.prepare(
+      "UPDATE tenants SET policy_version = COALESCE(policy_version, 1) + 1 WHERE id = ?"
+    ).bind(tenant.id)
+  ]);
 
   await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "policy.created", user.login, tenant.id, {
     policyId: id,
     name: body.name.trim(),
     effect: body.effect,
-    priority
+    priority,
+    version: 1
   });
 
-  return c.json({ ok: true, policy: { id, tenantId: tenant.id, name: body.name.trim(), effect: body.effect, priority } }, 201);
+  return c.json(
+    { ok: true, policy: { id, tenantId: tenant.id, name: body.name.trim(), effect: body.effect, priority, version: 1 } },
+    201
+  );
+});
+
+enterpriseRoutes.put("/policies/:id", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const policyId = c.req.param("id");
+  const existing = await c.env.DB.prepare("SELECT * FROM policy_rules WHERE id = ? LIMIT 1")
+    .bind(policyId)
+    .first<PolicyRuleRecord>();
+  if (!existing) return c.json({ error: "policy_not_found" }, 404);
+
+  const tenant = await assertTenantOwnership(c.env.DB, existing.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+
+  let body: {
+    name?: string;
+    effect?: "allow" | "deny";
+    priority?: number;
+    conditions?: Record<string, unknown>;
+    isActive?: boolean;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+
+  const nextEffect = body.effect ?? existing.effect;
+  if (nextEffect !== "allow" && nextEffect !== "deny") {
+    return c.json({ error: "invalid_policy_effect" }, 400);
+  }
+  const nextName = (body.name ?? existing.name).trim();
+  if (!nextName) return c.json({ error: "invalid_policy_name" }, 400);
+
+  let nextConditionsJson = existing.conditions_json;
+  if (body.conditions !== undefined) {
+    const condValidation = validatePolicyConditionsObject(body.conditions);
+    if (!condValidation.ok) {
+      return c.json({ error: "invalid_policy_conditions", message: condValidation.error }, 400);
+    }
+    nextConditionsJson = JSON.stringify(condValidation.value);
+  }
+
+  const nextPriority = Number.isInteger(body.priority) ? Number(body.priority) : existing.priority;
+  const nextActive = body.isActive === undefined ? existing.is_active : body.isActive ? 1 : 0;
+  const nextVersion = Number(existing.version ?? 1) + 1;
+  const histId = `ph_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE policy_rules
+       SET name = ?, effect = ?, priority = ?, conditions_json = ?, is_active = ?,
+           version = ?, updated_by = ?, updated_at = datetime('now')
+       WHERE id = ? AND tenant_id = ?`
+    ).bind(
+      nextName,
+      nextEffect,
+      nextPriority,
+      nextConditionsJson,
+      nextActive,
+      nextVersion,
+      user.login,
+      existing.id,
+      tenant.id
+    ),
+    c.env.DB.prepare(
+      `INSERT INTO policy_rule_history
+       (id, policy_id, tenant_id, version, action, name, effect, priority, conditions_json, is_active, changed_by)
+       VALUES (?, ?, ?, ?, 'updated', ?, ?, ?, ?, ?, ?)`
+    ).bind(
+      histId,
+      existing.id,
+      tenant.id,
+      nextVersion,
+      nextName,
+      nextEffect,
+      nextPriority,
+      nextConditionsJson,
+      nextActive,
+      user.login
+    ),
+    c.env.DB.prepare(
+      "UPDATE tenants SET policy_version = COALESCE(policy_version, 1) + 1 WHERE id = ?"
+    ).bind(tenant.id)
+  ]);
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "policy.updated", user.login, tenant.id, {
+    policyId: existing.id,
+    version: nextVersion,
+    effect: nextEffect,
+    isActive: nextActive === 1
+  });
+
+  return c.json({
+    ok: true,
+    policy: {
+      id: existing.id,
+      tenantId: tenant.id,
+      name: nextName,
+      effect: nextEffect,
+      priority: nextPriority,
+      isActive: nextActive === 1,
+      version: nextVersion
+    }
+  });
+});
+
+enterpriseRoutes.delete("/policies/:id", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const policyId = c.req.param("id");
+  const existing = await c.env.DB.prepare("SELECT * FROM policy_rules WHERE id = ? LIMIT 1")
+    .bind(policyId)
+    .first<PolicyRuleRecord>();
+  if (!existing) return c.json({ error: "policy_not_found" }, 404);
+
+  const tenant = await assertTenantOwnership(c.env.DB, existing.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+
+  const nextVersion = Number(existing.version ?? 1) + 1;
+  const histId = `ph_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+
+  await c.env.DB.batch([
+    c.env.DB.prepare(
+      `UPDATE policy_rules
+       SET is_active = 0, version = ?, updated_by = ?, updated_at = datetime('now')
+       WHERE id = ? AND tenant_id = ?`
+    ).bind(nextVersion, user.login, existing.id, tenant.id),
+    c.env.DB.prepare(
+      `INSERT INTO policy_rule_history
+       (id, policy_id, tenant_id, version, action, name, effect, priority, conditions_json, is_active, changed_by)
+       VALUES (?, ?, ?, ?, 'deactivated', ?, ?, ?, ?, 0, ?)`
+    ).bind(
+      histId,
+      existing.id,
+      tenant.id,
+      nextVersion,
+      existing.name,
+      existing.effect,
+      existing.priority,
+      existing.conditions_json,
+      user.login
+    ),
+    c.env.DB.prepare(
+      "UPDATE tenants SET policy_version = COALESCE(policy_version, 1) + 1 WHERE id = ?"
+    ).bind(tenant.id)
+  ]);
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "policy.deactivated", user.login, tenant.id, {
+    policyId: existing.id,
+    version: nextVersion
+  });
+
+  return c.json({ ok: true, policyId: existing.id, isActive: false, version: nextVersion });
+});
+
+enterpriseRoutes.get("/policies/:id/history", requireAuth, requireScope("tenant:read"), async (c) => {
+  const user = c.get("user")!;
+  const policyId = c.req.param("id");
+  const existing = await c.env.DB.prepare("SELECT tenant_id FROM policy_rules WHERE id = ? LIMIT 1")
+    .bind(policyId)
+    .first<{ tenant_id: string }>();
+  if (!existing) return c.json({ error: "policy_not_found" }, 404);
+
+  const tenant = await assertTenantOwnership(c.env.DB, existing.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+
+  const res = await c.env.DB.prepare(
+    "SELECT * FROM policy_rule_history WHERE policy_id = ? AND tenant_id = ? ORDER BY version ASC"
+  )
+    .bind(policyId, tenant.id)
+    .all();
+
+  return c.json({ ok: true, history: res.results ?? [] });
+});
+
+enterpriseRoutes.patch("/tenants/:id/policy-settings", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const tenantId = c.req.param("id");
+  const tenant = await assertTenantOwnership(c.env.DB, tenantId, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+
+  let body: {
+    defaultPolicyEffect?: "allow" | "deny";
+    executionSuspended?: boolean;
+    suspendedReason?: string;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+
+  if (
+    body.defaultPolicyEffect !== undefined &&
+    body.defaultPolicyEffect !== "allow" &&
+    body.defaultPolicyEffect !== "deny"
+  ) {
+    return c.json({ error: "invalid_default_policy_effect" }, 400);
+  }
+
+  const current = await c.env.DB.prepare(
+    "SELECT default_policy_effect, execution_suspended, suspended_reason FROM tenants WHERE id = ? LIMIT 1"
+  )
+    .bind(tenant.id)
+    .first<{ default_policy_effect: string; execution_suspended: number; suspended_reason: string | null }>();
+
+  const nextDefault = body.defaultPolicyEffect ?? (current?.default_policy_effect === "deny" ? "deny" : "allow");
+  const nextSuspended =
+    body.executionSuspended === undefined ? Number(current?.execution_suspended ?? 0) : body.executionSuspended ? 1 : 0;
+  const nextReason =
+    nextSuspended === 1
+      ? (body.suspendedReason ?? current?.suspended_reason ?? "Administrative emergency hold").trim()
+      : null;
+
+  await c.env.DB.prepare(
+    `UPDATE tenants
+     SET default_policy_effect = ?, execution_suspended = ?, suspended_reason = ?,
+         policy_version = COALESCE(policy_version, 1) + 1, updated_at = datetime('now')
+     WHERE id = ?`
+  )
+    .bind(nextDefault, nextSuspended, nextReason, tenant.id)
+    .run();
+
+  if (nextSuspended === 1) {
+    await invalidateTenantKv(c.env, tenant.subdomain);
+  } else {
+    await syncTenantToKv(c.env, tenant.subdomain);
+  }
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "tenant.policy_settings_updated", user.login, tenant.id, {
+    defaultPolicyEffect: nextDefault,
+    executionSuspended: nextSuspended === 1,
+    suspendedReason: nextReason
+  });
+
+  return c.json({
+    ok: true,
+    tenantId: tenant.id,
+    defaultPolicyEffect: nextDefault,
+    executionSuspended: nextSuspended === 1,
+    suspendedReason: nextReason
+  });
+});
+
+enterpriseRoutes.post("/approvals", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  let body: {
+    tenantId?: string;
+    toolName?: string;
+    amountAtomic?: string;
+    asset?: string;
+    network?: string;
+    agentId?: string;
+    expiresInSeconds?: number;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+
+  if (!body.tenantId || !body.toolName || !body.amountAtomic || !body.network) {
+    return c.json({ error: "missing_required_fields" }, 400);
+  }
+  if (!/^\d+$/.test(body.amountAtomic)) {
+    return c.json({ error: "invalid_amount_atomic" }, 400);
+  }
+
+  const tenant = await assertTenantOwnership(c.env.DB, body.tenantId, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+
+  const id = `apr_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const ttl = Math.min(86_400, Math.max(60, Number(body.expiresInSeconds ?? 900)));
+  const expiresAt = new Date(Date.now() + ttl * 1000).toISOString();
+
+  await c.env.DB.prepare(
+    `INSERT INTO approval_requests
+     (id, tenant_id, tool_name, amount_atomic, asset, network, agent_id, requested_by, status, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
+  )
+    .bind(
+      id,
+      tenant.id,
+      body.toolName.trim(),
+      body.amountAtomic,
+      (body.asset ?? "USDC").trim().toUpperCase(),
+      body.network.trim(),
+      body.agentId?.trim() ?? null,
+      user.login,
+      expiresAt
+    )
+    .run();
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "approval.requested", user.login, tenant.id, {
+    approvalId: id,
+    toolName: body.toolName.trim(),
+    amountAtomic: body.amountAtomic
+  });
+
+  return c.json({ ok: true, approvalId: id, status: "pending", expiresAt }, 201);
+});
+
+enterpriseRoutes.post("/approvals/:id/approve", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const approvalId = c.req.param("id");
+  const row = await c.env.DB.prepare("SELECT * FROM approval_requests WHERE id = ? LIMIT 1")
+    .bind(approvalId)
+    .first<{
+      id: string;
+      tenant_id: string;
+      requested_by: string;
+      status: string;
+      expires_at: string;
+    }>();
+  if (!row) return c.json({ error: "approval_not_found" }, 404);
+
+  const tenant = await assertTenantOwnership(c.env.DB, row.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+  if (row.status !== "pending") return c.json({ error: "approval_not_pending", status: row.status }, 409);
+  if (Date.parse(row.expires_at) <= Date.now()) return c.json({ error: "approval_expired" }, 410);
+  if (row.requested_by === user.login && user.is_admin !== 1) {
+    return c.json(
+      {
+        error: "separation_of_duties_violation",
+        message: "Approval requester cannot self-approve unless operating under dual-admin override."
+      },
+      403
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    "UPDATE approval_requests SET status = 'approved', approved_by = ?, approved_at = ? WHERE id = ?"
+  )
+    .bind(user.login, nowIso, row.id)
+    .run();
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "approval.approved", user.login, tenant.id, {
+    approvalId: row.id
+  });
+
+  return c.json({ ok: true, approvalId: row.id, status: "approved", approvedBy: user.login, approvedAt: nowIso });
 });
 
 enterpriseRoutes.post("/policies/evaluate", requireAuth, requireScope("tenant:read"), async (c) => {
@@ -875,6 +1830,7 @@ enterpriseRoutes.post("/finance/refunds", requireAuth, requireScope("tenant:writ
     amountAtomic?: string;
     network?: string;
     reason?: string;
+    idempotencyKey?: string;
   };
   try {
     body = await c.req.json();
@@ -899,6 +1855,23 @@ enterpriseRoutes.post("/finance/refunds", requireAuth, requireScope("tenant:writ
   const tenant = await assertTenantOwnership(c.env.DB, body.tenantId, user.id, user.is_admin);
   if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
 
+  const idempotencyKey =
+    (c.req.header("Idempotency-Key") ?? body.idempotencyKey)?.trim() || null;
+  if (idempotencyKey) {
+    const existingRef = await c.env.DB.prepare(
+      "SELECT id, status FROM refund_requests WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1"
+    )
+      .bind(tenant.id, idempotencyKey)
+      .first<{ id: string; status: string }>();
+    if (existingRef) {
+      return c.json({ ok: true, refundId: existingRef.id, status: existingRef.status, idempotentReplay: true }, 200);
+    }
+  }
+
+  if (!isValidWalletForNetwork(body.network, body.recipientWallet)) {
+    return c.json({ error: "invalid_recipient_wallet_for_network" }, 400);
+  }
+
   // Verify the original transaction exists, belongs to this tenant, and is a REAL settled transaction
   const tx = await c.env.DB.prepare(
     "SELECT id, amount_atomic, network, status FROM transactions WHERE id = ? AND tenant_id = ? LIMIT 1"
@@ -922,17 +1895,16 @@ enterpriseRoutes.post("/finance/refunds", requireAuth, requireScope("tenant:writ
     return c.json({ error: "refund_network_mismatch" }, 400);
   }
 
-  const priorRefunds = await c.env.DB.prepare(
-    `SELECT COALESCE(SUM(CAST(amount_atomic AS INTEGER)), 0) AS total_refunded
-     FROM refund_requests
+  const priorRows = await c.env.DB.prepare(
+    `SELECT amount_atomic FROM refund_requests
      WHERE transaction_id = ? AND tenant_id = ? AND status != 'rejected'`
   )
     .bind(tx.id, tenant.id)
-    .first<{ total_refunded: number }>();
+    .all<{ amount_atomic: string }>();
 
   const requestedAtomic = BigInt(body.amountAtomic);
   const txAtomic = BigInt(tx.amount_atomic);
-  const alreadyRefunded = BigInt(priorRefunds?.total_refunded ?? 0);
+  const alreadyRefunded = sumAtomicStrings((priorRows.results ?? []).map((r) => r.amount_atomic));
   if (alreadyRefunded + requestedAtomic > txAtomic) {
     return c.json(
       {
@@ -946,8 +1918,8 @@ enterpriseRoutes.post("/finance/refunds", requireAuth, requireScope("tenant:writ
   const id = `ref_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
   await c.env.DB.prepare(
     `INSERT INTO refund_requests
-     (id, transaction_id, tenant_id, requested_by, recipient_wallet, amount_atomic, network, reason, status)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending')`
+     (id, transaction_id, tenant_id, requested_by, recipient_wallet, amount_atomic, network, reason, status, idempotency_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)`
   )
     .bind(
       id,
@@ -957,7 +1929,8 @@ enterpriseRoutes.post("/finance/refunds", requireAuth, requireScope("tenant:writ
       body.recipientWallet.trim(),
       body.amountAtomic,
       tx.network,
-      body.reason.trim()
+      body.reason.trim(),
+      idempotencyKey
     )
     .run();
 
@@ -970,6 +1943,8 @@ enterpriseRoutes.post("/finance/refunds", requireAuth, requireScope("tenant:writ
     network: tx.network,
     realSettlement: false,
     finality: "pending",
+    lifecycleState: "refund_pending",
+    idempotencyKey: `refund_req:${id}`,
     metadata: { refundId: id, reason: body.reason.trim(), requestedBy: user.login }
   });
 
@@ -1046,7 +2021,8 @@ enterpriseRoutes.post(
     const nowIso = new Date().toISOString();
     await c.env.DB.prepare(
       `UPDATE refund_requests
-       SET status = ?, refund_tx_hash = ?, resolution_note = ?, resolved_at = ?
+       SET status = ?, refund_tx_hash = ?, resolution_note = ?, resolved_at = ?,
+           approved_by = COALESCE(approved_by, ?), approved_at = COALESCE(approved_at, ?)
        WHERE id = ?`
     )
       .bind(
@@ -1054,6 +2030,8 @@ enterpriseRoutes.post(
         body.refundTxHash?.trim() ?? null,
         body.note?.trim() ?? null,
         nowIso,
+        body.status === "approved" || body.status === "settled" ? user.login : null,
+        body.status === "approved" || body.status === "settled" ? nowIso : null,
         refund.id
       )
       .run();
@@ -1067,8 +2045,11 @@ enterpriseRoutes.post(
         amountAtomic: refund.amount_atomic,
         network: refund.network,
         txHash: body.refundTxHash!.trim(),
+        providerReference: body.refundTxHash!.trim(),
         realSettlement: true,
         finality: "refunded",
+        lifecycleState: "refunded",
+        idempotencyKey: `refund_settled:${refund.id}`,
         metadata: { refundId: refund.id, resolvedBy: user.login }
       });
     }
@@ -1093,6 +2074,251 @@ enterpriseRoutes.post(
     return c.json({ ok: true, refundId: refund.id, status: body.status, resolvedAt: nowIso });
   }
 );
+
+enterpriseRoutes.get("/finance/disputes", requireAuth, requireScope("ledger:read"), async (c) => {
+  const user = c.get("user")!;
+  const tenantId = c.req.query("tenant_id")?.trim();
+  if (!tenantId) return c.json({ error: "missing_tenant_id" }, 400);
+  const tenant = await assertTenantOwnership(c.env.DB, tenantId, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+  const res = await c.env.DB.prepare(
+    "SELECT * FROM financial_disputes WHERE tenant_id = ? ORDER BY created_at DESC LIMIT 200"
+  )
+    .bind(tenant.id)
+    .all();
+  return c.json({ ok: true, disputes: res.results ?? [] });
+});
+
+enterpriseRoutes.post("/finance/disputes", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  let body: { tenantId?: string; transactionId?: string; amountAtomic?: string; asset?: string; reason?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  if (!body.tenantId || !body.transactionId || !body.reason?.trim()) {
+    return c.json({ error: "missing_required_fields" }, 400);
+  }
+  const tenant = await assertTenantOwnership(c.env.DB, body.tenantId, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+
+  const tx = await c.env.DB.prepare(
+    "SELECT id, amount_atomic, network, status FROM transactions WHERE id = ? AND tenant_id = ? LIMIT 1"
+  )
+    .bind(body.transactionId, tenant.id)
+    .first<{ id: string; amount_atomic: string; network: string; status: string }>();
+  if (!tx) return c.json({ error: "transaction_not_found" }, 404);
+  const disputeAtomic = body.amountAtomic?.trim() || tx.amount_atomic;
+  if (!/^\d+$/.test(disputeAtomic) || BigInt(disputeAtomic) <= 0n || BigInt(disputeAtomic) > BigInt(tx.amount_atomic)) {
+    return c.json({ error: "invalid_dispute_amount_atomic" }, 400);
+  }
+
+  const id = `dsp_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const asset = (body.asset ?? "USDC").trim().toUpperCase();
+  await c.env.DB.prepare(
+    `INSERT INTO financial_disputes
+     (id, transaction_id, tenant_id, opened_by, amount_atomic, asset, network, reason, status)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open')`
+  )
+    .bind(id, tx.id, tenant.id, user.login, disputeAtomic, asset, tx.network, body.reason.trim())
+    .run();
+
+  await appendFinancialLedgerEvent(c.env.DB, c.env.JWT_SECRET, {
+    transactionId: tx.id,
+    tenantId: tenant.id,
+    eventType: "dispute_opened",
+    direction: "debit",
+    amountAtomic: disputeAtomic,
+    asset,
+    network: tx.network,
+    realSettlement: false,
+    finality: "disputed",
+    lifecycleState: "disputed",
+    idempotencyKey: `dispute_open:${id}`,
+    metadata: { disputeId: id, reason: body.reason.trim(), openedBy: user.login }
+  });
+
+  return c.json({ ok: true, disputeId: id, status: "open" }, 201);
+});
+
+enterpriseRoutes.post("/finance/disputes/:id/resolve", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const disputeId = c.req.param("id");
+  let body: { status?: "resolved_merchant" | "resolved_refund" | "dismissed"; note?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  if (body.status !== "resolved_merchant" && body.status !== "resolved_refund" && body.status !== "dismissed") {
+    return c.json({ error: "invalid_dispute_resolution_status" }, 400);
+  }
+  const dispute = await c.env.DB.prepare("SELECT * FROM financial_disputes WHERE id = ? LIMIT 1")
+    .bind(disputeId)
+    .first<{ id: string; transaction_id: string; tenant_id: string; amount_atomic: string; asset: string; network: string; status: string }>();
+  if (!dispute) return c.json({ error: "dispute_not_found" }, 404);
+  const tenant = await assertTenantOwnership(c.env.DB, dispute.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+  if (dispute.status !== "open" && dispute.status !== "under_review") {
+    return c.json({ error: "dispute_already_resolved" }, 409);
+  }
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    "UPDATE financial_disputes SET status = ?, resolution_note = ?, resolved_by = ?, resolved_at = ? WHERE id = ?"
+  )
+    .bind(body.status, body.note?.trim() ?? null, user.login, nowIso, dispute.id)
+    .run();
+
+  await appendFinancialLedgerEvent(c.env.DB, c.env.JWT_SECRET, {
+    transactionId: dispute.transaction_id,
+    tenantId: dispute.tenant_id,
+    eventType: "dispute_resolved",
+    direction: body.status === "resolved_refund" ? "debit" : "credit",
+    amountAtomic: dispute.amount_atomic,
+    asset: dispute.asset,
+    network: dispute.network,
+    realSettlement: false,
+    finality: "reconciled",
+    lifecycleState: "reconciled",
+    idempotencyKey: `dispute_resolved:${dispute.id}`,
+    metadata: { disputeId: dispute.id, resolution: body.status, resolvedBy: user.login }
+  });
+
+  return c.json({ ok: true, disputeId: dispute.id, status: body.status, resolvedAt: nowIso });
+});
+
+enterpriseRoutes.post("/finance/adjustments", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  let body: {
+    tenantId?: string;
+    transactionId?: string;
+    direction?: "credit" | "debit";
+    amountAtomic?: string;
+    asset?: string;
+    network?: string;
+    reason?: string;
+    idempotencyKey?: string;
+  };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  if (!body.tenantId || !body.amountAtomic || !body.network || !body.reason?.trim() || (body.direction !== "credit" && body.direction !== "debit")) {
+    return c.json({ error: "missing_or_invalid_fields" }, 400);
+  }
+  if (!/^\d+$/.test(body.amountAtomic) || BigInt(body.amountAtomic) <= 0n) {
+    return c.json({ error: "invalid_adjustment_amount_atomic" }, 400);
+  }
+  const tenant = await assertTenantOwnership(c.env.DB, body.tenantId, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+
+  const idempotencyKey = (c.req.header("Idempotency-Key") ?? body.idempotencyKey)?.trim() || null;
+  if (idempotencyKey) {
+    const existing = await c.env.DB.prepare(
+      "SELECT id, status FROM financial_adjustments WHERE tenant_id = ? AND idempotency_key = ? LIMIT 1"
+    )
+      .bind(tenant.id, idempotencyKey)
+      .first<{ id: string; status: string }>();
+    if (existing) {
+      return c.json({ ok: true, adjustmentId: existing.id, status: existing.status, idempotentReplay: true });
+    }
+  }
+
+  const id = `adj_${crypto.randomUUID().replace(/-/g, "").slice(0, 20)}`;
+  const asset = (body.asset ?? "USDC").trim().toUpperCase();
+  await c.env.DB.prepare(
+    `INSERT INTO financial_adjustments
+     (id, tenant_id, transaction_id, direction, amount_atomic, asset, network, reason, requested_by, status, idempotency_key)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_approval', ?)`
+  )
+    .bind(
+      id,
+      tenant.id,
+      body.transactionId?.trim() ?? null,
+      body.direction,
+      body.amountAtomic,
+      asset,
+      body.network.trim(),
+      body.reason.trim(),
+      user.login,
+      idempotencyKey
+    )
+    .run();
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "financial_adjustment.requested", user.login, tenant.id, {
+    adjustmentId: id,
+    direction: body.direction,
+    amountAtomic: body.amountAtomic,
+    asset
+  });
+
+  return c.json({ ok: true, adjustmentId: id, status: "pending_approval" }, 201);
+});
+
+enterpriseRoutes.post("/finance/adjustments/:id/approve", requireAuth, requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const adjId = c.req.param("id");
+  const adj = await c.env.DB.prepare("SELECT * FROM financial_adjustments WHERE id = ? LIMIT 1")
+    .bind(adjId)
+    .first<{
+      id: string;
+      tenant_id: string;
+      transaction_id: string | null;
+      direction: "credit" | "debit";
+      amount_atomic: string;
+      asset: string;
+      network: string;
+      reason: string;
+      requested_by: string;
+      status: string;
+    }>();
+  if (!adj) return c.json({ error: "adjustment_not_found" }, 404);
+  const tenant = await assertTenantOwnership(c.env.DB, adj.tenant_id, user.id, user.is_admin);
+  if (!tenant) return c.json({ error: "forbidden" }, 403);
+  if (adj.status !== "pending_approval") return c.json({ error: "adjustment_already_processed", status: adj.status }, 409);
+
+  // Strict dual authorization: requester cannot approve their own financial adjustment
+  if (adj.requested_by === user.login) {
+    return c.json(
+      {
+        error: "dual_authorization_required",
+        message: "Financial adjustments require a second independent approver (cannot self-approve)."
+      },
+      403
+    );
+  }
+
+  const nowIso = new Date().toISOString();
+  await c.env.DB.prepare(
+    "UPDATE financial_adjustments SET status = 'approved', approved_by = ?, approved_at = ? WHERE id = ?"
+  )
+    .bind(user.login, nowIso, adj.id)
+    .run();
+
+  await appendFinancialLedgerEvent(c.env.DB, c.env.JWT_SECRET, {
+    transactionId: adj.transaction_id ?? adj.id,
+    tenantId: adj.tenant_id,
+    eventType: "reconciliation_adjustment",
+    direction: adj.direction,
+    amountAtomic: adj.amount_atomic,
+    asset: adj.asset,
+    network: adj.network,
+    realSettlement: false,
+    finality: "reconciled",
+    lifecycleState: "reconciled",
+    idempotencyKey: `adjustment:${adj.id}`,
+    metadata: { adjustmentId: adj.id, requestedBy: adj.requested_by, approvedBy: user.login, reason: adj.reason }
+  });
+
+  await appendAuditEvidence(c.env.DB, c.env.JWT_SECRET, "financial_adjustment.approved", user.login, tenant.id, {
+    adjustmentId: adj.id,
+    requestedBy: adj.requested_by
+  });
+
+  return c.json({ ok: true, adjustmentId: adj.id, status: "approved", approvedBy: user.login, approvedAt: nowIso });
+});
 
 enterpriseRoutes.get("/audit/chain", requireAuth, requireScope("ledger:read"), async (c) => {
   const user = c.get("user")!;
