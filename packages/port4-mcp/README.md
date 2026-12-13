@@ -4,6 +4,8 @@
 
 Connect Cursor, Claude Desktop, Windsurf, or any terminal workflow to [Port4 (`port4.dev`)](https://port4.dev) Paid MCP (`2026-07-28`) and Cloudflare Code Mode endpoints with strict client-side spend caps.
 
+Card checkout is intentionally outside this bridge: Port4 uses Stripe Connect destination charges for Visa/card purchases, paying each provider's share to their connected account while the MCP bridge continues to authenticate tool calls with x402/MPP.
+
 - Source code: https://github.com/Port4-dev/port4-mcp (Star on GitHub)
 - Documentation: https://port4.dev/docs
 

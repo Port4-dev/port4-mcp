@@ -1072,7 +1072,7 @@ registerTest("T1-F1-06", "F1", 1, async () => {
 
 // --- F2: D1 Schema & Migrations ---
 registerTest("T1-F2-01", "F2", 1, async () => {
-  assert.equal(MIGRATION_SQL_LIST.length, 13);
+  assert.equal(MIGRATION_SQL_LIST.length, 14);
   const db = new MockD1Database(true);
   try {
     const fk = await db.prepare("PRAGMA foreign_key_check").all();
@@ -3183,7 +3183,7 @@ registerTest("T1-F14-03", "F14", 1, async () => {
 
 registerTest("T1-F14-04", "F14", 1, async () => {
   assert.equal(MIGRATION_FILES[0], "0001_init.sql");
-  assert.equal(MIGRATION_FILES[MIGRATION_FILES.length - 1], "0013_institutional_hardening.sql");
+  assert.equal(MIGRATION_FILES[MIGRATION_FILES.length - 1], "0014_stripe_connect_tool_payouts.sql");
 });
 
 registerTest("T1-F14-05", "F14", 1, async () => {

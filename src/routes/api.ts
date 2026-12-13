@@ -1,5 +1,5 @@
 import { Hono } from "hono";
-import type { AppEnv, TenantRecord, ToolRecord, TransactionRecord } from "../types";
+import type { AppEnv, TenantRecord, ToolRecord, TransactionRecord, TenantStatus, UserPlan } from "../types";
 import { requireAuth, requireScope } from "../middleware/auth";
 import {
   invalidateTenantKv,
@@ -42,6 +42,61 @@ const RESERVED_SUBDOMAINS = new Set(["www", "api", "app", "admin", "auth", "stat
 const SUBDOMAIN_RE = /^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$/;
 const TOOL_NAME_RE = /^[a-zA-Z0-9_-]{2,64}$/;
 const HTTP_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"]);
+const STRIPE_ACCOUNT_ID_RE = /^acct_[A-Za-z0-9]+$/;
+const ISO_COUNTRY_RE = /^[A-Z]{2}$/;
+
+interface StripeConnectedAccount {
+  id?: string;
+  charges_enabled?: boolean;
+  payouts_enabled?: boolean;
+  details_submitted?: boolean;
+  requirements?: { disabled_reason?: string | null };
+  error?: { message?: string };
+}
+
+function stripeUsdToCents(value: string): number | null {
+  const normalized = value.replace(/^\$/, "").trim();
+  const match = /^(\d+)(?:\.(\d{1,2}))?$/.exec(normalized);
+  if (!match) return null;
+  const cents = BigInt(match[1]) * 100n + BigInt((match[2] ?? "").padEnd(2, "0"));
+  // Stripe permits up to eight digits for USD card charges; keep values in JS's safe range too.
+  if (cents < 50n || cents > 99_999_999n) return null;
+  return Number(cents);
+}
+
+function platformFeeCents(grossAmountCents: number, plan: UserPlan): number {
+  const basisPoints = plan === "pro" ? 100 : 300;
+  return Math.max(1, Math.ceil((grossAmountCents * basisPoints) / 10_000));
+}
+
+async function stripeApi<T>(
+  secretKey: string,
+  path: string,
+  init: RequestInit = {}
+): Promise<{ response: Response; body: T | { error?: { message?: string } } }> {
+  const response = await fetch(`https://api.stripe.com/v1${path}`, {
+    ...init,
+    headers: {
+      Authorization: `Bearer ${secretKey}`,
+      ...(init.body ? { "Content-Type": "application/x-www-form-urlencoded" } : {}),
+      ...init.headers
+    },
+    signal: AbortSignal.timeout(10_000)
+  });
+  return { response, body: (await response.json()) as T | { error?: { message?: string } } };
+}
+
+function stripeErrorMessage(body: unknown): string {
+  if (typeof body !== "object" || body === null || !("error" in body)) {
+    return "Stripe could not complete this request.";
+  }
+  const error = (body as { error?: unknown }).error;
+  if (typeof error !== "object" || error === null || !("message" in error)) {
+    return "Stripe could not complete this request.";
+  }
+  const message = (error as { message?: unknown }).message;
+  return typeof message === "string" && message ? message : "Stripe could not complete this request.";
+}
 
 function validateUpstreamBaseUrl(
   value: string,
@@ -273,12 +328,17 @@ apiRoutes.post("/webhooks/stripe", async (c) => {
     type?: string;
     data?: {
       object?: {
+        id?: string;
         client_reference_id?: string | null;
         customer?: string | null;
         customer_email?: string | null;
         customer_details?: { email?: string | null } | null;
         card?: { brand?: string | null; last4?: string | null } | null;
-        metadata?: { user_id?: string };
+        metadata?: { user_id?: string; kind?: string; tenant_id?: string; tool_id?: string };
+        charges_enabled?: boolean;
+        payouts_enabled?: boolean;
+        details_submitted?: boolean;
+        requirements?: { disabled_reason?: string | null } | null;
       };
     };
   };
@@ -292,7 +352,29 @@ apiRoutes.post("/webhooks/stripe", async (c) => {
   const userId = (obj?.client_reference_id || obj?.metadata?.user_id || "").trim();
   const customerId = typeof obj?.customer === "string" ? obj.customer : null;
 
-  if (event.type === "checkout.session.completed" && userId) {
+  if (event.type === "account.updated" && STRIPE_ACCOUNT_ID_RE.test(obj?.id ?? "")) {
+    await c.env.DB.prepare(
+      `UPDATE stripe_connected_accounts
+       SET charges_enabled = ?, payouts_enabled = ?, details_submitted = ?, disabled_reason = ?, updated_at = datetime('now')
+       WHERE stripe_account_id = ?`
+    )
+      .bind(
+        obj?.charges_enabled ? 1 : 0,
+        obj?.payouts_enabled ? 1 : 0,
+        obj?.details_submitted ? 1 : 0,
+        obj?.requirements?.disabled_reason ?? null,
+        obj?.id
+      )
+      .run();
+  } else if (event.type === "checkout.session.completed" && obj?.metadata?.kind === "tool_card_checkout" && obj.id) {
+    await c.env.DB.prepare(
+      `UPDATE stripe_tool_checkouts
+       SET status = 'completed', completed_at = COALESCE(completed_at, datetime('now'))
+       WHERE stripe_session_id = ? AND status = 'created'`
+    )
+      .bind(obj.id)
+      .run();
+  } else if (event.type === "checkout.session.completed" && userId) {
     const auditId = `aud_${crypto.randomUUID().replace(/-/g, "").slice(0, 16)}`;
     await c.env.DB.batch([
       c.env.DB.prepare(
@@ -403,6 +485,142 @@ apiRoutes.post("/webhooks/stripe", async (c) => {
   return c.json({ received: true });
 });
 
+/**
+ * Starts a card-only Checkout Session for one tool. The destination-charge
+ * configuration transfers the provider share to that tenant's connected account
+ * atomically when Stripe captures the payment.
+ */
+apiRoutes.post("/checkout/tenants/:subdomain/tools/:toolName", async (c) => {
+  const stripeKey = c.env.STRIPE_SECRET_KEY?.trim();
+  if (!stripeKey) return c.json({ error: "stripe_not_configured" }, 501);
+
+  const subdomain = c.req.param("subdomain").trim().toLowerCase();
+  const toolName = c.req.param("toolName").trim();
+  if (!SUBDOMAIN_RE.test(subdomain) || !TOOL_NAME_RE.test(toolName)) {
+    return c.json({ error: "invalid_checkout_target" }, 400);
+  }
+
+  const record = await c.env.DB.prepare(
+    `SELECT t.id AS tenant_id, t.name AS tenant_name, t.status AS tenant_status,
+            u.id AS provider_user_id, COALESCE(u.plan, 'free') AS provider_plan,
+            tool.id AS tool_id, tool.name AS tool_name, tool.description AS tool_description,
+            tool.price_usd, tool.is_active, ca.stripe_account_id
+     FROM tenants t
+     INNER JOIN users u ON u.id = t.user_id
+     INNER JOIN tools tool ON tool.tenant_id = t.id
+     LEFT JOIN stripe_connected_accounts ca ON ca.tenant_id = t.id
+     WHERE t.subdomain = ? AND t.deleted_at IS NULL AND tool.name = ? LIMIT 1`
+  )
+    .bind(subdomain, toolName)
+    .first<{
+      tenant_id: string;
+      tenant_name: string;
+      tenant_status: TenantStatus;
+      provider_user_id: string;
+      provider_plan: UserPlan;
+      tool_id: string;
+      tool_name: string;
+      tool_description: string;
+      price_usd: string;
+      is_active: number;
+      stripe_account_id: string | null;
+    }>();
+
+  if (!record || record.tenant_status !== "active" || record.is_active !== 1) {
+    return c.json({ error: "tool_not_available" }, 404);
+  }
+  if (!record.stripe_account_id || !STRIPE_ACCOUNT_ID_RE.test(record.stripe_account_id)) {
+    return c.json({ error: "provider_card_payout_not_ready" }, 409);
+  }
+
+  const grossAmountCents = stripeUsdToCents(record.price_usd);
+  if (grossAmountCents === null) {
+    return c.json(
+      {
+        error: "card_price_not_supported",
+        message: "Visa card checkout requires a USD price with no fractions of a cent, between $0.50 and $999,999.99."
+      },
+      422
+    );
+  }
+  const applicationFeeCents = platformFeeCents(grossAmountCents, record.provider_plan);
+  if (applicationFeeCents >= grossAmountCents) {
+    return c.json({ error: "invalid_platform_fee" }, 422);
+  }
+
+  try {
+    const accountResult = await stripeApi<StripeConnectedAccount>(
+      stripeKey,
+      `/accounts/${encodeURIComponent(record.stripe_account_id)}`
+    );
+    if (!accountResult.response.ok) {
+      return c.json({ error: "provider_card_payout_not_ready" }, 409);
+    }
+    const account = accountResult.body as StripeConnectedAccount;
+    await c.env.DB.prepare(
+      `UPDATE stripe_connected_accounts
+       SET charges_enabled = ?, payouts_enabled = ?, details_submitted = ?, disabled_reason = ?, updated_at = datetime('now')
+       WHERE tenant_id = ? AND stripe_account_id = ?`
+    )
+      .bind(
+        account.charges_enabled ? 1 : 0,
+        account.payouts_enabled ? 1 : 0,
+        account.details_submitted ? 1 : 0,
+        account.requirements?.disabled_reason ?? null,
+        record.tenant_id,
+        record.stripe_account_id
+      )
+      .run();
+    if (!account.charges_enabled || !account.payouts_enabled) {
+      return c.json({ error: "provider_card_payout_not_ready" }, 409);
+    }
+
+    const origin = (c.env.APP_URL || "https://port4.dev").replace(/\/$/, "");
+    const transferGroup = `p4_tool_${record.tenant_id}_${crypto.randomUUID().replace(/-/g, "")}`;
+    const form = new URLSearchParams({
+      mode: "payment",
+      "payment_method_types[0]": "card",
+      "line_items[0][price_data][currency]": "usd",
+      "line_items[0][price_data][product_data][name]": `${record.tenant_name}: ${record.tool_name}`.slice(0, 250),
+      "line_items[0][price_data][product_data][description]": record.tool_description.slice(0, 500),
+      "line_items[0][price_data][unit_amount]": String(grossAmountCents),
+      "line_items[0][quantity]": "1",
+      "payment_intent_data[application_fee_amount]": String(applicationFeeCents),
+      "payment_intent_data[transfer_data][destination]": record.stripe_account_id,
+      "payment_intent_data[transfer_group]": transferGroup,
+      "metadata[kind]": "tool_card_checkout",
+      "metadata[tenant_id]": record.tenant_id,
+      "metadata[tool_id]": record.tool_id,
+      "payment_intent_data[metadata][kind]": "tool_card_checkout",
+      "payment_intent_data[metadata][tenant_id]": record.tenant_id,
+      "payment_intent_data[metadata][tool_id]": record.tool_id,
+      success_url: `${origin}/dashboard?card_payment=success&session_id={CHECKOUT_SESSION_ID}`,
+      cancel_url: `${origin}/dashboard?card_payment=cancelled`
+    });
+    const sessionResult = await stripeApi<{ id?: string; url?: string }>(stripeKey, "/checkout/sessions", {
+      method: "POST",
+      body: form.toString()
+    });
+    if (!sessionResult.response.ok || !sessionResult.body || !(sessionResult.body as { url?: string }).url) {
+      return c.json(
+        { error: "stripe_checkout_failed", message: stripeErrorMessage(sessionResult.body) },
+        502
+      );
+    }
+    const session = sessionResult.body as { id: string; url: string };
+    await c.env.DB.prepare(
+      `INSERT INTO stripe_tool_checkouts
+       (stripe_session_id, tenant_id, tool_id, stripe_account_id, gross_amount_cents, platform_fee_cents)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    )
+      .bind(session.id, record.tenant_id, record.tool_id, record.stripe_account_id, grossAmountCents, applicationFeeCents)
+      .run();
+    return c.json({ ok: true, checkout_url: session.url, session_id: session.id });
+  } catch {
+    return c.json({ error: "stripe_unreachable", message: "Unable to reach Stripe API." }, 502);
+  }
+});
+
 // All Control Plane routes below require a valid GitHub OAuth JWT session or Bearer API Key
 apiRoutes.use("/tenants/*", requireAuth);
 apiRoutes.use("/tenants", requireAuth);
@@ -466,6 +684,134 @@ apiRoutes.post("/billing/upgrade", requireScope("tenant:write"), async (c) => {
   } catch {
     return c.json({ error: "stripe_unreachable", message: "Unable to reach Stripe API." }, 502);
   }
+});
+
+/** Create or resume Stripe Express onboarding for the provider who owns this endpoint. */
+apiRoutes.post("/tenants/:id/stripe-connect/onboarding", requireScope("tenant:write"), async (c) => {
+  const user = c.get("user")!;
+  const stripeKey = c.env.STRIPE_SECRET_KEY?.trim();
+  if (!stripeKey) return c.json({ error: "stripe_not_configured" }, 501);
+
+  let body: { country?: string };
+  try {
+    body = await c.req.json();
+  } catch {
+    return c.json({ error: "invalid_json" }, 400);
+  }
+  const country = (body.country ?? "").trim().toUpperCase();
+  if (!ISO_COUNTRY_RE.test(country)) {
+    return c.json({ error: "invalid_country", message: "Use a two-letter ISO 3166-1 country code." }, 400);
+  }
+
+  const tenant = await c.env.DB.prepare(
+    "SELECT id, name FROM tenants WHERE id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1"
+  )
+    .bind(c.req.param("id"), user.id)
+    .first<{ id: string; name: string }>();
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+
+  const existing = await c.env.DB.prepare(
+    "SELECT stripe_account_id FROM stripe_connected_accounts WHERE tenant_id = ? LIMIT 1"
+  )
+    .bind(tenant.id)
+    .first<{ stripe_account_id: string }>();
+
+  try {
+    let accountId = existing?.stripe_account_id;
+    if (!accountId) {
+      const accountForm = new URLSearchParams({
+        type: "express",
+        country,
+        "capabilities[card_payments][requested]": "true",
+        "capabilities[transfers][requested]": "true",
+        "metadata[tenant_id]": tenant.id,
+        "metadata[provider_user_id]": user.id
+      });
+      if (user.email) accountForm.set("email", user.email);
+      const accountResult = await stripeApi<StripeConnectedAccount>(stripeKey, "/accounts", {
+        method: "POST",
+        body: accountForm.toString()
+      });
+      if (!accountResult.response.ok || !accountResult.body || !STRIPE_ACCOUNT_ID_RE.test((accountResult.body as StripeConnectedAccount).id ?? "")) {
+        return c.json(
+          { error: "stripe_connect_account_failed", message: stripeErrorMessage(accountResult.body) },
+          502
+        );
+      }
+      const account = accountResult.body as StripeConnectedAccount & { id: string };
+      accountId = account.id;
+      await c.env.DB.prepare(
+        `INSERT INTO stripe_connected_accounts
+         (tenant_id, stripe_account_id, country, charges_enabled, payouts_enabled, details_submitted, disabled_reason)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`
+      )
+        .bind(
+          tenant.id,
+          accountId,
+          country,
+          account.charges_enabled ? 1 : 0,
+          account.payouts_enabled ? 1 : 0,
+          account.details_submitted ? 1 : 0,
+          account.requirements?.disabled_reason ?? null
+        )
+        .run();
+    }
+
+    const origin = (c.env.APP_URL || "https://port4.dev").replace(/\/$/, "");
+    const accountLinkForm = new URLSearchParams({
+      account: accountId,
+      type: "account_onboarding",
+      refresh_url: `${origin}/dashboard?stripe_connect=refresh&tenant=${encodeURIComponent(tenant.id)}`,
+      return_url: `${origin}/dashboard?stripe_connect=return&tenant=${encodeURIComponent(tenant.id)}`
+    });
+    const linkResult = await stripeApi<{ url?: string }>(stripeKey, "/account_links", {
+      method: "POST",
+      body: accountLinkForm.toString()
+    });
+    if (!linkResult.response.ok || !(linkResult.body as { url?: string }).url) {
+      return c.json(
+        { error: "stripe_connect_link_failed", message: stripeErrorMessage(linkResult.body) },
+        502
+      );
+    }
+    return c.json({ ok: true, onboarding_url: (linkResult.body as { url: string }).url, account_id: accountId });
+  } catch {
+    return c.json({ error: "stripe_unreachable", message: "Unable to reach Stripe API." }, 502);
+  }
+});
+
+/** Return the last verified provider payout readiness for this endpoint. */
+apiRoutes.get("/tenants/:id/stripe-connect", requireScope("tenant:read"), async (c) => {
+  const user = c.get("user")!;
+  const tenant = await c.env.DB.prepare(
+    "SELECT id FROM tenants WHERE id = ? AND user_id = ? AND deleted_at IS NULL LIMIT 1"
+  )
+    .bind(c.req.param("id"), user.id)
+    .first<{ id: string }>();
+  if (!tenant) return c.json({ error: "tenant_not_found" }, 404);
+  const linked = await c.env.DB.prepare(
+    `SELECT stripe_account_id, country, charges_enabled, payouts_enabled, details_submitted, disabled_reason
+     FROM stripe_connected_accounts WHERE tenant_id = ? LIMIT 1`
+  )
+    .bind(tenant.id)
+    .first<{
+      stripe_account_id: string;
+      country: string;
+      charges_enabled: number;
+      payouts_enabled: number;
+      details_submitted: number;
+      disabled_reason: string | null;
+    }>();
+  if (!linked) return c.json({ connected: false });
+  return c.json({
+    connected: true,
+    account_id: linked.stripe_account_id,
+    country: linked.country,
+    charges_enabled: linked.charges_enabled === 1,
+    payouts_enabled: linked.payouts_enabled === 1,
+    details_submitted: linked.details_submitted === 1,
+    disabled_reason: linked.disabled_reason
+  });
 });
 
 apiRoutes.get("/tenants", requireScope("tenant:read"), async (c) => {

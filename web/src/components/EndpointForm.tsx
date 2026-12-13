@@ -141,6 +141,9 @@ export function EndpointForm({
   const [error, setError] = useState<string | null>(null);
   const [editError, setEditError] = useState<string | null>(null);
   const [verifyingTenantId, setVerifyingTenantId] = useState<string | null>(null);
+  const [connectingTenantId, setConnectingTenantId] = useState<string | null>(null);
+  const [stripeCountry, setStripeCountry] = useState("");
+  const [stripeConnectBusy, setStripeConnectBusy] = useState(false);
   const [deletingToolId, setDeletingToolId] = useState<string | null>(null);
   const [createdSecret, setCreatedSecret] = useState<{
     subdomain: string;
@@ -661,6 +664,33 @@ export function EndpointForm({
       await onRefresh();
     } catch (err) {
       setEditError(err instanceof Error ? err.message : "Failed to archive endpoint.");
+    }
+  };
+
+  const handleStripeConnect = async (tenantId: string) => {
+    const country = stripeCountry.trim().toUpperCase();
+    if (!/^[A-Z]{2}$/.test(country)) {
+      setEditError("Enter the two-letter country code for the business receiving card payouts (for example, UG or US).");
+      return;
+    }
+    setStripeConnectBusy(true);
+    setEditError(null);
+    try {
+      const res = await fetch(`/api/tenants/${tenantId}/stripe-connect/onboarding`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ country })
+      });
+      const data = (await res.json().catch(() => ({}))) as { onboarding_url?: string; error?: string; message?: string };
+      if (!res.ok || !data.onboarding_url) {
+        setEditError(data.message || data.error || "Unable to start card payout setup.");
+        return;
+      }
+      window.location.assign(data.onboarding_url);
+    } catch {
+      setEditError("Unable to start card payout setup.");
+    } finally {
+      setStripeConnectBusy(false);
     }
   };
 
@@ -1241,6 +1271,18 @@ export function EndpointForm({
                       >
                         <Pencil className="w-3.5 h-3.5" />
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEditError(null);
+                          setConnectingTenantId((current) => (current === tenant.id ? null : tenant.id));
+                          setStripeCountry("");
+                        }}
+                        className="inline-flex items-center justify-center min-h-[38px] sm:min-h-[30px] rounded-lg border border-[#F6821F]/35 bg-[#F6821F]/10 px-2 text-[10px] font-medium text-[#C25906] hover:bg-[#F6821F]/20 cursor-pointer"
+                        title="Set up Visa card payouts"
+                      >
+                        Card payouts
+                      </button>
                       {tenant.subdomain !== "demo" && (
                         <button
                           type="button"
@@ -1253,6 +1295,29 @@ export function EndpointForm({
                       )}
                     </div>
                   </div>
+
+                  {connectingTenantId === tenant.id && (
+                    <div className="rounded-xl border border-[#F6821F]/25 bg-[#FFF7ED] p-3 flex flex-col sm:flex-row sm:items-end gap-2">
+                      <label className="flex-1 flex flex-col gap-1">
+                        <span className="text-[11px] font-medium text-zinc-700">Business country (ISO code)</span>
+                        <input
+                          value={stripeCountry}
+                          onChange={(e) => setStripeCountry(e.target.value.toUpperCase().slice(0, 2))}
+                          placeholder="UG"
+                          maxLength={2}
+                          className="font-mono text-xs uppercase bg-white border border-zinc-300 rounded-lg px-2.5 min-h-[38px]"
+                        />
+                      </label>
+                      <button
+                        type="button"
+                        disabled={stripeConnectBusy}
+                        onClick={() => void handleStripeConnect(tenant.id)}
+                        className="cf-btn-primary inline-flex items-center justify-center rounded-lg px-3 min-h-[38px] text-xs cursor-pointer disabled:opacity-60"
+                      >
+                        {stripeConnectBusy ? "Opening…" : "Continue to Stripe"}
+                      </button>
+                    </div>
+                  )}
 
                   {/* In-Place Endpoint Editor */}
                   {editingTenantId === tenant.id && (

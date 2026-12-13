@@ -20,6 +20,7 @@ Port4 is an open-source, multi-tenant gateway for Stateless MCP (`2026-07-28`), 
 
 - **Stateless MCP (`2026-07-28`):** `POST`-only JSON-RPC 2.0, 64 KiB body limit, DNS-rebinding `Origin` checks, header/body consistency validation, cursor-paginated `tools/list`, and free `$0` tools.
 - **Dual payment rails (x402 v2 + Tempo MPP):** Supports 8 EVM USDC chains, 2 Tempo OUSD chains, and 2 Solana SPL USDC chains. Payments settle directly to merchant wallets with durable replay protection (`PaymentReplayGuard` Durable Object).
+- **Visa/card checkout with Stripe Connect:** Each endpoint provider can onboard a dedicated Stripe Express connected account. Card Checkout uses a destination charge: the provider share transfers to that account on capture, while Port4 retains the plan fee (3% Developer / 1% Pro, rounded up to cents).
 - **Cloudflare Code Mode (`@cloudflare/codemode`):** Runs agent JavaScript inside isolated Cloudflare Dynamic Workers (`LOADER`, `globalOutbound: null`) with JSON Schema validation, max sub-call limits, and atomic spend enforcement.
 - **Security and zero trust:** Optional Cloudflare One Access (`x402+oauth_v2`, ML-DSA + RS256 JWKS), Visa Trusted Agent Protocol (TAP RFC 9421 ML-DSA / Ed25519 + JKT checks), HKDF-SHA256 + AES-256-GCM encrypted upstream secrets, and HMAC-SHA256 `X-Port4-Signature` outbound signing.
 - **Async metering ledger:** Cloudflare Queues (`METERING_EVENTS`) deduplicate settled calls into D1 (`processed_metering_events`, `transactions`, `usage_rollups`) with optional R2 NDJSON archiving.
@@ -135,7 +136,7 @@ npm run deploy
 | `PORT4_TREASURY_WALLET` / `PORT4_TREASURY_SOLANA_WALLET` | Var / Secret | Platform fee recipient wallets (EVM / Solana) |
 | `VISA_TAP_REGISTRY_URL` | Var | Visa TAP JWKS directory URL (default `https://auth.visacli.sh`) |
 | `TEMPO_MAINNET_RPC_URL` / `TEMPO_TESTNET_RPC_URL` | Var / Secret | Tempo JSON-RPC endpoints for OUSD MPP verification |
-| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRO_PRICE_ID` | Secret | Optional Stripe billing credentials for Pro plan upgrades |
+| `STRIPE_SECRET_KEY` / `STRIPE_WEBHOOK_SECRET` / `STRIPE_PRO_PRICE_ID` | Secret | Stripe API key, webhook signing secret, and Pro subscription price. The API key and webhook secret are also required for provider Connect onboarding and Visa/card tool checkout. |
 | `MCP_RATE_LIMIT_PER_MINUTE` | Var | Fallback per-minute rate limit when tenant RPM is unset (default `120`) |
 | `POST_QUANTUM_ONLY` | Var | Set to `"true"` to reject legacy RSA/ECDSA/Ed25519 keys and enforce ML-DSA-only auth |
 
@@ -148,6 +149,19 @@ Tenants can configure a primary payout wallet plus up to 10 additional chain wal
 - **EVM (`0x...` Circle USDC):** Base Mainnet (`eip155:8453`), Base Sepolia (`eip155:84532`), Arbitrum One (`eip155:42161`), Arbitrum Sepolia (`eip155:421614`), Optimism (`eip155:10`), Polygon PoS (`eip155:137`), Ethereum Mainnet (`eip155:1`), Avalanche C-Chain (`eip155:43114`)
 - **Tempo (`0x...` Visa CLI OUSD):** Tempo Mainnet (`eip155:4217`), Tempo Testnet (`eip155:42431`)
 - **Solana (`Base58` SPL USDC):** Solana Mainnet (`solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp`), Solana Devnet (`solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1`)
+
+## Visa Card Payments and Provider Payouts
+
+Port4 keeps crypto settlement non-custodial. Visa/card checkout is a separate Stripe Connect rail for providers that want to accept cards.
+
+1. The endpoint owner opens **Card payouts** in the dashboard, supplies their business country, and completes the Stripe-hosted Express onboarding flow.
+2. Stripe sends `account.updated` to `POST /api/webhooks/stripe`; Port4 records whether charges and payouts are enabled for that endpoint.
+3. A client starts card checkout with `POST /api/checkout/tenants/:subdomain/tools/:toolName`. The returned `checkout_url` is a Stripe-hosted, card-only Checkout Session.
+4. The Checkout Session is a Stripe destination charge. `payment_intent_data.transfer_data.destination` is the provider's connected account and `application_fee_amount` is Port4's plan fee. Stripe transfers the remaining tool price to the provider account when the payment is captured.
+
+Configure Stripe to deliver at least `account.updated` and `checkout.session.completed` to `https://<your-domain>/api/webhooks/stripe`. The webhook signature is required; do not expose `STRIPE_SECRET_KEY` in the frontend.
+
+Card prices must be whole USD cents and range from `$0.50` through `$999,999.99`; lower-resolution x402 prices such as `$0.001` remain available through x402/MPP but cannot be represented as a Visa card charge. A successful Checkout Session records payment completion, but it does not replace the x402 credential required for MCP execution.
 
 ---
 
