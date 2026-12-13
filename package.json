@@ -25,6 +25,8 @@
     "test:pq-interop": "node scripts/test-pq-interop.mjs",
     "test:adversarial": "node scripts/test-adversarial-and-load.mjs",
     "test:cli": "node packages/port4-mcp/bin/port4-mcp.mjs --self-test",
+    "verify:production": "node scripts/verify-production-readiness.mjs",
+    "verify:production:cards": "node scripts/verify-production-readiness.mjs --require-stripe",
     "test:e2e": "node scripts/test-local-e2e.mjs",
     "test:all": "npm run typecheck && npm run test:enterprise && npm run test:pq-interop && npm run test:adversarial && npm test && npm run test:cli",
     "db:migrate:local": "wrangler d1 migrations apply port4-db --local",

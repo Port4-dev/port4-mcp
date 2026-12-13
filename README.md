@@ -161,6 +161,15 @@ Port4 keeps crypto settlement non-custodial. Visa/card checkout is a separate St
 
 Configure Stripe to deliver at least `account.updated` and `checkout.session.completed` to `https://<your-domain>/api/webhooks/stripe`. The webhook signature is required; do not expose `STRIPE_SECRET_KEY` in the frontend.
 
+Before enabling card checkout in production, add `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, and `STRIPE_PRO_PRICE_ID` as Cloudflare Worker secrets, then verify the live capability without exposing any credentials:
+
+```bash
+npx wrangler secret put STRIPE_SECRET_KEY
+npx wrangler secret put STRIPE_WEBHOOK_SECRET
+npx wrangler secret put STRIPE_PRO_PRICE_ID
+npm run verify:production:cards
+```
+
 Card prices must be whole USD cents and range from `$0.50` through `$999,999.99`; lower-resolution x402 prices such as `$0.001` remain available through x402/MPP but cannot be represented as a Visa card charge. A successful Checkout Session records payment completion, but it does not replace the x402 credential required for MCP execution.
 
 ---
