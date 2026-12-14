@@ -5,7 +5,10 @@ import { invalidateTenantKv, syncTenantToKv, syncUserTenantsToKv } from "../lib/
 import { resolveEmailFrom, sendTransactionalEmail } from "../lib/email";
 import { buildHealthReport } from "../lib/health";
 import { formatAtomicUsdc } from "../lib/crypto";
-import { getSupportedNetwork } from "../lib/networks";
+import { getSupportedNetwork, MAINNET_NETWORKS_SQL } from "../lib/networks";
+
+const mainnetSettlement = `status = 'settled' AND network IN (${MAINNET_NETWORKS_SQL})`;
+const tenantMainnetSettlement = `tx.status = 'settled' AND tx.network IN (${MAINNET_NETWORKS_SQL})`;
 
 export const adminRoutes = new Hono<AppEnv>();
 
@@ -34,19 +37,23 @@ adminRoutes.get("/stats", async (c) => {
     c.env.DB.prepare(
       `SELECT COUNT(*) AS total_transactions,
               SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS verified_settled_transactions,
+              SUM(CASE WHEN ${mainnetSettlement} THEN 1 ELSE 0 END) AS mainnet_settled_transactions,
+              SUM(CASE WHEN status = 'settled' AND network NOT IN (${MAINNET_NETWORKS_SQL}) THEN 1 ELSE 0 END) AS non_mainnet_settled_transactions,
               SUM(CASE WHEN status = 'sandbox_settled' THEN 1 ELSE 0 END) AS simulated_sandbox_transactions,
-              COALESCE(SUM(CAST(amount_atomic AS INTEGER)), 0) AS gross_atomic_volume,
-              COALESCE(SUM(CASE WHEN status = 'settled' THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS verified_atomic_volume,
-              COALESCE(SUM(CASE WHEN is_platform_fee = 1 THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS net_platform_atomic,
-              COALESCE(SUM(CASE WHEN is_platform_fee = 1 THEN 1 ELSE 0 END), 0) AS platform_fee_calls
+              CAST(COALESCE(SUM(CASE WHEN ${mainnetSettlement} THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS TEXT) AS gross_atomic_volume,
+              CAST(COALESCE(SUM(CASE WHEN status = 'settled' THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS TEXT) AS verified_atomic_volume,
+              CAST(COALESCE(SUM(CASE WHEN ${mainnetSettlement} AND is_platform_fee = 1 THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS TEXT) AS net_platform_atomic,
+              COALESCE(SUM(CASE WHEN ${mainnetSettlement} AND is_platform_fee = 1 THEN 1 ELSE 0 END), 0) AS platform_fee_calls
        FROM transactions`
     ).first<{
       total_transactions: number;
       verified_settled_transactions: number | null;
+      mainnet_settled_transactions: number | null;
+      non_mainnet_settled_transactions: number | null;
       simulated_sandbox_transactions: number | null;
-      gross_atomic_volume: number;
-      verified_atomic_volume: number;
-      net_platform_atomic: number;
+      gross_atomic_volume: string;
+      verified_atomic_volume: string;
+      net_platform_atomic: string;
       platform_fee_calls: number;
     }>()
   ]);
@@ -65,6 +72,8 @@ adminRoutes.get("/stats", async (c) => {
     featured_tenants: tenantsRow?.featured_tenants ?? 0,
     total_transactions: txRow?.total_transactions ?? 0,
     verified_settled_transactions: txRow?.verified_settled_transactions ?? 0,
+    mainnet_settled_transactions: txRow?.mainnet_settled_transactions ?? 0,
+    non_mainnet_settled_transactions: txRow?.non_mainnet_settled_transactions ?? 0,
     simulated_sandbox_transactions: txRow?.simulated_sandbox_transactions ?? 0,
     gross_usdc_volume: formatAtomicUsdc(grossAtomic, 4),
     verified_usdc_volume: formatAtomicUsdc(verifiedAtomic, 4),
@@ -88,7 +97,7 @@ adminRoutes.get("/tenants", async (c) => {
             t.network, t.status, t.is_featured, t.call_count, t.created_at,
             u.id AS owner_id, u.login AS owner_login, COALESCE(u.plan, 'free') AS owner_plan,
             COUNT(tx.id) AS total_calls,
-            COALESCE(SUM(CAST(tx.amount_atomic AS INTEGER)), 0) AS total_revenue_atomic
+            CAST(COALESCE(SUM(CASE WHEN ${tenantMainnetSettlement} THEN CAST(tx.amount_atomic AS INTEGER) ELSE 0 END), 0) AS TEXT) AS total_revenue_atomic
      FROM tenants t
      LEFT JOIN users u ON u.id = t.user_id
      LEFT JOIN transactions tx ON tx.tenant_id = t.id
@@ -110,13 +119,13 @@ adminRoutes.get("/tenants", async (c) => {
     owner_login: string;
     owner_plan: UserPlan;
     total_calls: number;
-    total_revenue_atomic: number;
+    total_revenue_atomic: string;
   }>();
 
   let tenants = (res.results ?? []).map((row) => ({
     ...row,
     total_calls: Math.max(Number(row.call_count ?? 0), Number(row.total_calls ?? 0)),
-    total_revenue_usd: (Number(row.total_revenue_atomic ?? 0) / 1_000_000).toFixed(4)
+    total_revenue_usd: formatAtomicUsdc(row.total_revenue_atomic ?? "0", 4)
   }));
 
   if (q) {
@@ -246,7 +255,7 @@ adminRoutes.get("/traffic", async (c) => {
             COUNT(*) AS total_calls,
             SUM(CASE WHEN status = 'settled' THEN 1 ELSE 0 END) AS verified_calls,
             SUM(CASE WHEN status = 'sandbox_settled' THEN 1 ELSE 0 END) AS sandbox_calls,
-            COALESCE(SUM(CAST(amount_atomic AS INTEGER)), 0) AS volume_atomic,
+            CAST(COALESCE(SUM(CASE WHEN ${mainnetSettlement} THEN CAST(amount_atomic AS INTEGER) ELSE 0 END), 0) AS TEXT) AS volume_atomic,
             COALESCE(ROUND(AVG(latency_ms)), 0) AS avg_latency_ms
      FROM transactions
      GROUP BY hour_utc
@@ -257,7 +266,7 @@ adminRoutes.get("/traffic", async (c) => {
     total_calls: number;
     verified_calls: number;
     sandbox_calls: number;
-    volume_atomic: number;
+    volume_atomic: string;
     avg_latency_ms: number;
   }>();
 
@@ -266,7 +275,7 @@ adminRoutes.get("/traffic", async (c) => {
     total_calls: Number(row.total_calls ?? 0),
     verified_calls: Number(row.verified_calls ?? 0),
     sandbox_calls: Number(row.sandbox_calls ?? 0),
-    volume_usd: (Number(row.volume_atomic ?? 0) / 1_000_000).toFixed(4),
+    volume_usd: formatAtomicUsdc(row.volume_atomic ?? "0", 4),
     avg_latency_ms: Number(row.avg_latency_ms ?? 0)
   }));
 

@@ -29,13 +29,17 @@ export interface LedgerFilters {
   limit: number;
 }
 
+export interface LedgerSummary {
+  total_calls: number;
+  total_usd: string;
+  avg_latency_ms: number;
+  simulated_calls: number;
+  non_mainnet_calls: number;
+}
+
 interface RevenueTableProps {
   transactions: LedgerTransaction[];
-  summary: {
-    total_calls: number;
-    total_usd: string;
-    avg_latency_ms: number;
-  };
+  summary: LedgerSummary;
   authenticated?: boolean;
   dailySeries?: DailyLedgerPoint[];
   pagination?: {
@@ -75,28 +79,40 @@ export function RevenueTable({
 
   return (
     <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3">
+        {authenticated && <>
         <MetricCard
           icon={<Coins className="w-4 h-4 text-[#F6821F]" />}
-          label="Settled Revenue"
+          label="Mainnet Settled Volume"
           value={`$${summary.total_usd} USDC/OUSD`}
         />
         <MetricCard
           icon={<Activity className="w-4 h-4 text-[#F6821F]" />}
-          label="Paid Calls"
+          label="Mainnet Paid Calls"
           value={String(summary.total_calls)}
         />
         <MetricCard
           icon={<Clock className="w-4 h-4 text-[#F6821F]" />}
-          label="Avg Latency"
+          label="Mainnet Avg Latency"
           value={`${summary.avg_latency_ms} ms`}
         />
+        </>}
+        <MetricCard
+          icon={<Activity className="w-4 h-4 text-zinc-500" />}
+          label={authenticated ? "Sandbox Simulations" : "Recent Sandbox Simulations"}
+          value={String(summary.simulated_calls)}
+        />
+        {authenticated && <MetricCard
+          icon={<Activity className="w-4 h-4 text-zinc-500" />}
+          label="Testnet / Other Settled Calls"
+          value={String(summary.non_mainnet_calls)}
+        />}
       </div>
 
       {dailySeries.length > 0 && (
         <div className="cf-card rounded-2xl p-4 flex flex-col gap-2">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-zinc-900">Daily Call Volume (UTC)</span>
+            <span className="text-xs font-semibold text-zinc-900">Daily Mainnet Paid Calls (UTC)</span>
             <span className="font-mono text-[10px] text-zinc-500">
               Last {dailySeries.length} active days
             </span>
@@ -105,7 +121,7 @@ export function RevenueTable({
             viewBox={`0 0 ${Math.max(140, dailySeries.length * 28)} 64`}
             className="w-full h-16 overflow-visible"
             role="img"
-            aria-label="Daily call volume bar chart"
+            aria-label="Daily mainnet paid calls bar chart"
           >
             {dailySeries.map((pt, idx) => {
               const barHeight = Math.max(4, Math.round((pt.calls / maxDailyCalls) * 44));
@@ -203,7 +219,7 @@ export function RevenueTable({
               {transactions.length === 0 ? (
                 <tr>
                   <td colSpan={5} className="py-8 text-center text-zinc-500">
-                    No settled calls yet.
+                    No matching calls.
                   </td>
                 </tr>
               ) : (
@@ -227,8 +243,8 @@ export function RevenueTable({
                           <ExternalLink className="w-3 h-3" />
                         </a>
                       ) : (
-                        <span className="text-zinc-500" title="Simulated off-chain sandbox receipt">
-                          {tx.tx_hash.slice(0, 10)}...{tx.tx_hash.slice(-6)} (sim)
+                        <span className="text-zinc-500" title={tx.status === "sandbox_settled" ? "Simulated off-chain sandbox receipt" : undefined}>
+                          {tx.tx_hash.slice(0, 10)}...{tx.tx_hash.slice(-6)}{tx.status === "sandbox_settled" ? " (sim)" : ""}
                         </span>
                       )}
                     </td>

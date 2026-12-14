@@ -32,10 +32,10 @@ jobs:
         run: |
           npm ci
           npm --prefix web ci
-      - name: Run Full Verification Suite
-        run: npm run test:all
       - name: Build Frontend SPA
         run: npm run build:web
+      - name: Run Full Verification Suite
+        run: npm run test:all
 
   deploy_staging:
     name: Deploy to Isolated Staging

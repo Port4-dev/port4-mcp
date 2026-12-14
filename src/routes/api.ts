@@ -10,6 +10,7 @@ import {
 import {
   decryptSecretAtRest,
   encryptSecretAtRest,
+  formatAtomicUsdc,
   hmacSha256Hex,
   isValidCustomAuthHeaderName,
   randomHex,
@@ -22,6 +23,7 @@ import { fetchNoRedirects } from "../lib/safe-fetch";
 import { sendCardConnectedEmail } from "../lib/email";
 import { parseOpenApiSpecToTools, parseOpenApiTextOrObject } from "../lib/openapi-import";
 import {
+  MAINNET_NETWORKS_SQL,
   SUPPORTED_NETWORKS,
   getSupportedNetwork,
   isSupportedNetwork,
@@ -186,7 +188,7 @@ apiRoutes.get("/public/ledger", async (c) => {
             tx.amount_atomic, tx.amount_usd, tx.network, tx.tx_hash, tx.status, tx.latency_ms, tx.created_at
      FROM transactions tx
      INNER JOIN tenants t ON t.id = tx.tenant_id
-     WHERE t.subdomain = 'demo'
+     WHERE t.subdomain = 'demo' AND tx.status = 'sandbox_settled'
      ORDER BY tx.created_at DESC
      LIMIT 25`
   ).all<TransactionRecord>();
@@ -1918,18 +1920,22 @@ apiRoutes.get("/ledger", requireScope("ledger:read"), async (c) => {
     to: c.req.query("to")
   });
 
-  const [rollupSummary, txCountRow, txRes, dailyRes, byTenantRes] = await Promise.all([
+  // usage_rollups includes demo activity. Base revenue on settled, nonzero
+  // ledger transactions instead, over the same filters as the visible table.
+  const paid = `tx.status = 'settled' AND tx.network IN (${MAINNET_NETWORKS_SQL}) AND CAST(tx.amount_atomic AS INTEGER) > 0`;
+  const [settledSummary, txCountRow, txRes, dailyRes, byTenantRes] = await Promise.all([
     c.env.DB.prepare(
-      `SELECT COALESCE(SUM(r.call_count), 0) AS total_calls,
-              COALESCE(SUM(r.gross_atomic), 0) AS total_atomic,
-              COALESCE(SUM(r.gross_usd), 0) AS total_usd,
-              COALESCE(SUM(r.total_latency_ms), 0) AS total_latency_ms
-       FROM usage_rollups r
-       INNER JOIN tenants t ON t.id = r.tenant_id
-       WHERE t.user_id = ?`
+      `SELECT COUNT(CASE WHEN ${paid} THEN 1 END) AS paid_calls,
+              CAST(COALESCE(SUM(CASE WHEN ${paid} THEN CAST(tx.amount_atomic AS INTEGER) ELSE 0 END), 0) AS TEXT) AS paid_atomic,
+              COALESCE(ROUND(AVG(CASE WHEN ${paid} THEN tx.latency_ms END)), 0) AS avg_latency_ms,
+              COUNT(CASE WHEN tx.status = 'sandbox_settled' THEN 1 END) AS simulated_calls,
+              COUNT(CASE WHEN tx.status = 'settled' AND tx.network NOT IN (${MAINNET_NETWORKS_SQL}) THEN 1 END) AS non_mainnet_calls
+       FROM transactions tx
+       INNER JOIN tenants t ON t.id = tx.tenant_id
+       WHERE ${whereSql}`
     )
-      .bind(user.id)
-      .first<{ total_calls: number; total_atomic: number; total_usd: number; total_latency_ms: number }>(),
+      .bind(...params)
+      .first<{ paid_calls: number; paid_atomic: string; avg_latency_ms: number; simulated_calls: number; non_mainnet_calls: number }>(),
     c.env.DB.prepare(
       `SELECT COUNT(*) AS total
        FROM transactions tx
@@ -1953,28 +1959,28 @@ apiRoutes.get("/ledger", requireScope("ledger:read"), async (c) => {
     c.env.DB.prepare(
       `SELECT substr(tx.created_at, 1, 10) AS day_utc,
               COUNT(*) AS calls,
-              COALESCE(SUM(CAST(tx.amount_atomic AS INTEGER)), 0) AS atomic_sum
+              CAST(SUM(CAST(tx.amount_atomic AS INTEGER)) AS TEXT) AS atomic_sum
        FROM transactions tx
        INNER JOIN tenants t ON t.id = tx.tenant_id
-       WHERE t.user_id = ?
+       WHERE ${whereSql} AND ${paid}
        GROUP BY day_utc
        ORDER BY day_utc DESC
        LIMIT 14`
     )
-      .bind(user.id)
-      .all<{ day_utc: string; calls: number; atomic_sum: number }>(),
+      .bind(...params)
+      .all<{ day_utc: string; calls: number; atomic_sum: string }>(),
     c.env.DB.prepare(
       `SELECT t.subdomain AS tenant_subdomain,
               COUNT(*) AS calls,
-              COALESCE(SUM(CAST(tx.amount_atomic AS INTEGER)), 0) AS atomic_sum
+              CAST(SUM(CAST(tx.amount_atomic AS INTEGER)) AS TEXT) AS atomic_sum
        FROM transactions tx
        INNER JOIN tenants t ON t.id = tx.tenant_id
-       WHERE t.user_id = ?
+       WHERE ${whereSql} AND ${paid}
        GROUP BY t.subdomain
-       ORDER BY atomic_sum DESC`
+       ORDER BY SUM(CAST(tx.amount_atomic AS INTEGER)) DESC`
     )
-      .bind(user.id)
-      .all<{ tenant_subdomain: string; calls: number; atomic_sum: number }>()
+      .bind(...params)
+      .all<{ tenant_subdomain: string; calls: number; atomic_sum: string }>()
   ]);
 
   const rawTransactions = txRes.results ?? [];
@@ -1991,25 +1997,16 @@ apiRoutes.get("/ledger", requireScope("ledger:read"), async (c) => {
   });
 
   const filteredTotal = Number(txCountRow?.total ?? transactions.length);
-  const rollupCalls = Number(rollupSummary?.total_calls ?? 0);
-  const rollupAtomic = Number(rollupSummary?.total_atomic ?? 0);
-  const txAtomic = rawTransactions.reduce((sum, tx) => sum + Number(tx.amount_atomic || 0), 0);
-  const totalCalls = Math.max(rollupCalls, filteredTotal);
-  const resolvedAtomic = rollupAtomic > 0 ? rollupAtomic : txAtomic;
-  const totalUsd = (resolvedAtomic / 1_000_000).toFixed(4);
-  const avgLatencyMs =
-    rollupCalls > 0
-      ? Math.round(Number(rollupSummary?.total_latency_ms ?? 0) / rollupCalls)
-      : transactions.length > 0
-        ? Math.round(transactions.reduce((sum, tx) => sum + tx.latency_ms, 0) / transactions.length)
-        : 0;
+  const settledAtomic = settledSummary?.paid_atomic ?? "0";
 
   return c.json({
     summary: {
-      total_calls: totalCalls,
-      total_atomic: String(resolvedAtomic),
-      total_usd: totalUsd,
-      avg_latency_ms: avgLatencyMs
+      total_calls: settledSummary?.paid_calls ?? 0,
+      total_atomic: settledAtomic,
+      total_usd: formatAtomicUsdc(settledAtomic, 4),
+      avg_latency_ms: settledSummary?.avg_latency_ms ?? 0,
+      simulated_calls: settledSummary?.simulated_calls ?? 0,
+      non_mainnet_calls: settledSummary?.non_mainnet_calls ?? 0
     },
     pagination: {
       limit,
@@ -2023,12 +2020,12 @@ apiRoutes.get("/ledger", requireScope("ledger:read"), async (c) => {
       .map((d) => ({
         day_utc: d.day_utc,
         calls: Number(d.calls ?? 0),
-        usd: (Number(d.atomic_sum ?? 0) / 1_000_000).toFixed(4)
+        usd: formatAtomicUsdc(d.atomic_sum ?? "0", 4)
       })),
     by_tenant: (byTenantRes.results ?? []).map((b) => ({
       tenant_subdomain: b.tenant_subdomain,
       calls: Number(b.calls ?? 0),
-      usd: (Number(b.atomic_sum ?? 0) / 1_000_000).toFixed(4)
+      usd: formatAtomicUsdc(b.atomic_sum ?? "0", 4)
     })),
     transactions
   });

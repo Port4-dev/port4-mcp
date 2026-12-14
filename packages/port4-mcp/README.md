@@ -18,7 +18,7 @@ For read-only discovery or manual payment signing:
       "command": "npx",
       "args": [
         "-y",
-        "port4-mcp",
+        "port4-mcp@1.1.0",
         "bridge",
         "--url",
         "https://port4.dev/mcp/demo",
@@ -42,7 +42,7 @@ For automatic x402 EIP-3009 signing, include optional peer dependencies `@x402/e
       "args": [
         "-y",
         "-p",
-        "port4-mcp",
+        "port4-mcp@1.1.0",
         "-p",
         "@x402/evm",
         "-p",
@@ -69,22 +69,22 @@ For automatic x402 EIP-3009 signing, include optional peer dependencies `@x402/e
 ## 2. Inspect Endpoints and Check CLI Options
 
 ```bash
-npx -y port4-mcp inspect https://port4.dev/mcp/demo
-npx -y port4-mcp --version
-npx -y port4-mcp --self-test
+npx -y port4-mcp@1.1.0 inspect https://port4.dev/mcp/demo
+npx -y port4-mcp@1.1.0 --version
+npx -y port4-mcp@1.1.0 --self-test
 ```
 
 ## 3. Manage Endpoints and Import OpenAPI Specs from CI/CD
 
 ```bash
 export PORT4_API_KEY="p4_live_..."
-npx -y port4-mcp tenants --api-base https://port4.dev
-npx -y port4-mcp create --subdomain weather --upstream https://api.weather.example --wallet 0xYourWallet
-npx -y port4-mcp tools add ten_123456 forecast --path /v1/forecast --method POST --price 0.005
-npx -y port4-mcp sync-mcp ten_123456 --mcp-path /mcp --price 0.005
-npx -y port4-mcp import-openapi ten_123456 https://api.example.com/openapi.json --price 0.005 --mcp-mode openapi_codemode
-npx -y port4-mcp import-openapi ten_123456 ./openapi.json --price 0.005 --mcp-mode codemode
-npx -y port4-mcp ledger --limit 50
+npx -y port4-mcp@1.1.0 tenants --api-base https://port4.dev
+npx -y port4-mcp@1.1.0 create --subdomain weather --upstream https://api.weather.example --wallet 0xYourWallet
+npx -y port4-mcp@1.1.0 tools add ten_123456 forecast --path /v1/forecast --method POST --price 0.005
+npx -y port4-mcp@1.1.0 sync-mcp ten_123456 --mcp-path /mcp --price 0.005
+npx -y port4-mcp@1.1.0 import-openapi ten_123456 https://api.example.com/openapi.json --price 0.005 --mcp-mode openapi_codemode
+npx -y port4-mcp@1.1.0 import-openapi ten_123456 ./openapi.json --price 0.005 --mcp-mode codemode
+npx -y port4-mcp@1.1.0 ledger --limit 50
 ```
 
 ## 4. Environment Variables

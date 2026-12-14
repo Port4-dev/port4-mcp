@@ -35,7 +35,9 @@ interface AdminStats {
   active_tenants: number;
   suspended_tenants: number;
   featured_tenants: number;
-  total_transactions: number;
+  mainnet_settled_transactions: number;
+  non_mainnet_settled_transactions: number;
+  simulated_sandbox_transactions: number;
   gross_usdc_volume: string;
   net_platform_revenue: string;
   platform_fee_calls: number;
@@ -351,12 +353,14 @@ export function AdminDashboard({
         </div>
       )}
 
-      <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-3">
         <Kpi icon={<Users className="w-4 h-4 text-[#F6821F]" />} label="Developers" value={String(stats?.total_users ?? 0)} />
         <Kpi icon={<Activity className="w-4 h-4 text-[#F6821F]" />} label="Endpoints" value={`${stats?.active_tenants ?? 0}/${stats?.total_tenants ?? 0}`} />
-        <Kpi icon={<Activity className="w-4 h-4 text-emerald-600" />} label="Settled Calls" value={String(stats?.total_transactions ?? 0)} />
-        <Kpi icon={<Coins className="w-4 h-4 text-[#F6821F]" />} label="Gross USDC" value={`$${stats?.gross_usdc_volume ?? "0.0000"}`} />
-        <Kpi icon={<Coins className="w-4 h-4 text-emerald-600" />} label="Net Revenue" value={`$${stats?.net_platform_revenue ?? "0.0000"}`} />
+        <Kpi icon={<Activity className="w-4 h-4 text-emerald-600" />} label="Mainnet Settled Calls" value={String(stats?.mainnet_settled_transactions ?? 0)} />
+        <Kpi icon={<Coins className="w-4 h-4 text-[#F6821F]" />} label="Mainnet Settled Volume" value={`$${stats?.gross_usdc_volume ?? "0.0000"}`} />
+        <Kpi icon={<Coins className="w-4 h-4 text-emerald-600" />} label="Mainnet Platform Fees" value={`$${stats?.net_platform_revenue ?? "0.0000"}`} />
+        <Kpi icon={<Activity className="w-4 h-4 text-zinc-500" />} label="Sandbox Simulations" value={String(stats?.simulated_sandbox_transactions ?? 0)} />
+        <Kpi icon={<Activity className="w-4 h-4 text-zinc-500" />} label="Testnet / Other Settled Calls" value={String(stats?.non_mainnet_settled_transactions ?? 0)} />
       </div>
 
       <section className="cf-card rounded-2xl overflow-hidden min-w-0">
@@ -393,7 +397,7 @@ export function AdminDashboard({
                 <th className="py-2.5 px-4">Owner</th>
                 <th className="py-2.5 px-4">Plan / Fee</th>
                 <th className="py-2.5 px-4">Calls</th>
-                <th className="py-2.5 px-4">Volume</th>
+                <th className="py-2.5 px-4">Mainnet Volume</th>
                 <th className="py-2.5 px-4">Featured</th>
                 <th className="py-2.5 px-4">Kill-Switch</th>
               </tr>
@@ -543,7 +547,7 @@ export function AdminDashboard({
                       fill="#F6821F"
                       fillOpacity={0.85}
                     >
-                      <title>{`${h.hour_utc}: ${h.total_calls} calls ($${h.volume_usd})`}</title>
+                      <title>{`${h.hour_utc}: ${h.total_calls} calls ($${h.volume_usd} mainnet)`}</title>
                     </rect>
                   );
                 })}
@@ -559,7 +563,7 @@ export function AdminDashboard({
                 <th className="py-2.5 px-4">Total Calls</th>
                 <th className="py-2.5 px-4">Verified</th>
                 <th className="py-2.5 px-4">Sandbox</th>
-                <th className="py-2.5 px-4">Volume</th>
+                <th className="py-2.5 px-4">Mainnet Volume</th>
                 <th className="py-2.5 px-4">Avg Latency</th>
               </tr>
             </thead>
@@ -667,7 +671,7 @@ export function AdminDashboard({
                       </a>
                     ) : (
                       <span className="text-zinc-500">
-                        {tx.tx_hash.slice(0, 10)}...{tx.tx_hash.slice(-6)} (simulated)
+                        {tx.tx_hash.slice(0, 10)}...{tx.tx_hash.slice(-6)}{tx.status === "sandbox_settled" ? " (simulated)" : ""}
                       </span>
                     )}
                   </td>

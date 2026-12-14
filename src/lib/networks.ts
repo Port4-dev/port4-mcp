@@ -131,6 +131,13 @@ export const SUPPORTED_NETWORKS: readonly SupportedNetwork[] = [
   }
 ] as const;
 
+// Only application-defined IDs enter this SQLite allowlist. Unknown networks
+// are excluded from mainnet reporting rather than treated as real revenue.
+export const MAINNET_NETWORKS_SQL = SUPPORTED_NETWORKS
+  .filter(({ isMainnet }) => isMainnet)
+  .map(({ id }) => "'" + id.replace(/'/g, "''") + "'")
+  .join(", ");
+
 const NETWORK_BY_ID = new Map<string, SupportedNetwork>(
   SUPPORTED_NETWORKS.map((net) => [net.id, net])
 );

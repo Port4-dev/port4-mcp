@@ -21,7 +21,7 @@ import readline from "node:readline";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
 
-export const CLI_VERSION = "1.0.0";
+export const CLI_VERSION = JSON.parse(fs.readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 const MICRO_PER_USD = 1_000_000n;
 const VALID_MCP_MODES = new Set(["direct", "codemode", "openapi_codemode"]);
 
@@ -1411,7 +1411,7 @@ Usage:
   port4-mcp --version
 
 Note: Automatic EIP-3009 signing requires optional peer dependencies \`@x402/evm\` and \`viem\`:
-  npx -y -p port4-mcp -p @x402/evm -p viem port4-mcp bridge --url https://port4.dev/mcp/demo
+  npx -y -p port4-mcp@${CLI_VERSION} -p @x402/evm -p viem port4-mcp bridge --url https://port4.dev/mcp/demo
 
 Environment Variables:
   PORT4_MCP_URL              Target Port4 MCP endpoint URL

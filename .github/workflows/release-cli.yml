@@ -1,0 +1,45 @@
+name: Release Port4 CLI
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact package version to publish (from the reviewed main branch)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: port4-cli-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'Port4-dev/port4-mcp' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    environment: npm-production
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - name: Verify the package from a clean install
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          version="$(node -p 'require("./packages/port4-mcp/package.json").version')"
+          test "$REQUESTED_VERSION" = "$version"
+          bash scripts/check-cli-package.sh "$RUNNER_TEMP/port4-release"
+      - name: Publish the tested tarball with npm trusted publishing
+        run: |
+          version="$(node -p 'require("./packages/port4-mcp/package.json").version')"
+          npm publish "$RUNNER_TEMP/port4-release/port4-mcp-$version.tgz" --access public --ignore-scripts

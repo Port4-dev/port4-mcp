@@ -6162,7 +6162,8 @@ registerTest("T4-01", "E2E-01", 4, async () => {
     });
     assert.equal(ledgerRes.status, 200);
     const ledger = await ledgerRes.json();
-    assert.equal(ledger.summary.total_calls, 1);
+    assert.equal(ledger.summary.total_calls, 0, "Testnet settlement is not a mainnet paid call");
+    assert.equal(ledger.summary.non_mainnet_calls, 1);
     assert.equal(ledger.transactions.length, 1);
   } finally {
     h.close();
@@ -6999,6 +7000,70 @@ registerTest("T5-OPS-01", "F11", 1, async () => {
     assert.equal(csvRes.status, 200);
     const csvText = await csvRes.text();
     assert.ok(csvText.includes('"\'=CMD()"'));
+  } finally {
+    h.close();
+  }
+});
+
+registerTest("T4-08", "LedgerReporting", 4, async () => {
+  const h = createHarness();
+  try {
+    const owner = await h.seedUser({ isAdmin: 0 });
+    const admin = await h.seedUser({ isAdmin: 1 });
+    await h.db.prepare(
+      "UPDATE tenants SET user_id = ? WHERE id = 'ten_port4_sandbox'"
+    ).bind(owner.id).run();
+
+    const cases = [
+      ["mainnet", "settled", "eip155:8453", "10000", 1, 10],
+      ["simulation", "sandbox_settled", "eip155:8453", "20000", 1, 20],
+      ["testnet", "settled", "eip155:84532", "30000", 1, 30],
+      ["unknown", "settled", "example:unknown", "40000", 1, 40],
+      ["failed", "failed", "eip155:8453", "50000", 1, 50],
+      ["free", "settled", "eip155:8453", "0", 0, 60]
+    ];
+    for (const [id, status, network, amount, fee, latency] of cases) {
+      await h.db.prepare(
+        `INSERT INTO transactions (id, tenant_id, tool_name, payer_wallet, amount_atomic,
+           amount_usd, network, tx_hash, status, latency_ms, is_platform_fee)
+         VALUES (?, 'ten_port4_sandbox', 'ping', '0x123', ?, '0', ?, ?, ?, ?, ?)`
+      ).bind(id, amount, network, "hash_" + id, status, latency, fee).run();
+    }
+
+    const json = async (pathname, cookie) => {
+      const response = await h.callApp("https://port4.dev" + pathname, {
+        headers: cookie ? { Cookie: cookie } : {}
+      });
+      assert.equal(response.status, 200);
+      return response.json();
+    };
+    const ledger = await json("/api/ledger?limit=1", owner.cookie);
+    assert.deepEqual(ledger.summary, {
+      total_calls: 1, total_atomic: "10000", total_usd: "0.0100",
+      avg_latency_ms: 10, simulated_calls: 1, non_mainnet_calls: 2
+    });
+    assert.equal(ledger.pagination.total, cases.length);
+    assert.equal(ledger.daily_series[0].usd, "0.0100");
+    assert.equal(ledger.by_tenant[0].calls, 1);
+    const sandboxOnly = await json("/api/ledger?status=sandbox_settled", owner.cookie);
+    assert.equal(sandboxOnly.summary.total_calls, 0);
+    assert.equal(sandboxOnly.summary.total_usd, "0.0000");
+    assert.equal(sandboxOnly.summary.simulated_calls, 1);
+    assert.deepEqual(sandboxOnly.daily_series, []);
+    assert.deepEqual((await json("/api/public/ledger")).transactions.map((tx) => tx.id), ["simulation"]);
+
+    const stats = await json("/api/admin/stats", admin.cookie);
+    assert.equal(stats.mainnet_settled_transactions, 2);
+    assert.equal(stats.non_mainnet_settled_transactions, 2);
+    assert.equal(stats.simulated_sandbox_transactions, 1);
+    assert.equal(stats.gross_usdc_volume, "0.0100");
+    assert.equal(stats.net_platform_revenue, "0.0100");
+    assert.equal(stats.platform_fee_calls, 1);
+    const traffic = await json("/api/admin/traffic", admin.cookie);
+    assert.equal(traffic.hours[0].volume_usd, "0.0100");
+    assert.equal(traffic.hours[0].sandbox_calls, 1);
+    const tenants = await json("/api/admin/tenants", admin.cookie);
+    assert.equal(tenants.tenants.find((t) => t.slug === "demo").total_revenue_usd, "0.0100");
   } finally {
     h.close();
   }
