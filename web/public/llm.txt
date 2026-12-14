@@ -11,7 +11,7 @@ Port4 turns REST APIs, OpenAPI 3.x specs, or upstream MCP servers into pay-per-c
 - Interactive Sandbox: https://port4.dev/sandbox
 - Console / Dashboard: https://port4.dev/dashboard (alias `/console`)
 - OpenAPI Discovery (`x-payment-info`): `GET https://{tenant}.port4.dev/openapi.json` and `GET https://port4.dev/mcp/{tenant}/openapi.json`
-- CLI & STDIO Bridge: `npx -y port4-mcp` (`packages/port4-mcp`)
+- CLI & STDIO Bridge: `npx -y port4-mcp@1.1.0` (`packages/port4-mcp`)
 - GitHub: https://github.com/Port4-dev
 - Contact: joronimo@port4.dev
 

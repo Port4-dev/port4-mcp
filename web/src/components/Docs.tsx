@@ -101,7 +101,7 @@ export function Docs({
       "command": "npx",
       "args": [
         "-y",
-        "port4-mcp",
+        "port4-mcp@1.1.0",
         "bridge",
         "--url",
         "https://port4.dev/mcp/demo",

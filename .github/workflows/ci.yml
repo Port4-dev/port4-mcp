@@ -96,8 +96,8 @@ jobs:
         run: npm run build:web
       - name: Run Conformance & Security Suite
         run: npm test
-      - name: Run port4-mcp CLI Self-Test
-        run: npm run test:cli
+      - name: Smoke-test the installable port4-mcp tarball
+        run: bash scripts/check-cli-package.sh "$RUNNER_TEMP/port4-cli-ci"
 
   dependency_security:
     name: Dependency Security Audit

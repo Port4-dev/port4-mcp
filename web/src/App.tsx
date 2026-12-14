@@ -17,7 +17,7 @@ import {
   X
 } from "lucide-react";
 import type { TenantItem } from "./components/EndpointForm";
-import type { DailyLedgerPoint, LedgerFilters, LedgerTransaction } from "./components/RevenueTable";
+import type { DailyLedgerPoint, LedgerFilters, LedgerSummary, LedgerTransaction } from "./components/RevenueTable";
 import type { FeaturedTenant } from "./components/Docs";
 
 // Code-split heavy views so `/` loads minimal JS on throttled 3G connections
@@ -92,7 +92,7 @@ export default function App() {
   const [featured, setFeatured] = useState<FeaturedTenant[]>([]);
   const [tenants, setTenants] = useState<TenantItem[]>([]);
   const [transactions, setTransactions] = useState<LedgerTransaction[]>([]);
-  const [summary, setSummary] = useState({ total_calls: 0, total_usd: "0.0000", avg_latency_ms: 0 });
+  const [summary, setSummary] = useState<LedgerSummary>({ total_calls: 0, total_usd: "0.0000", avg_latency_ms: 0, simulated_calls: 0, non_mainnet_calls: 0 });
   const [dailySeries, setDailySeries] = useState<DailyLedgerPoint[]>([]);
   const [ledgerPagination, setLedgerPagination] = useState<{
     limit: number;
@@ -191,7 +191,7 @@ export default function App() {
           if (lRes.ok) {
             const lJson = (await lRes.json()) as {
               transactions: LedgerTransaction[];
-              summary: { total_calls: number; total_usd: string; avg_latency_ms: number };
+              summary: LedgerSummary;
               daily_series?: DailyLedgerPoint[];
               pagination?: { limit: number; offset: number; total: number; has_more: boolean };
             };
@@ -222,14 +222,10 @@ export default function App() {
           const pubRes = await fetch("/api/public/ledger", { signal: controller.signal });
           if (pubRes.ok) {
             const pubJson = (await pubRes.json()) as { transactions: LedgerTransaction[] };
-            const txs = pubJson.transactions;
-            const totalUsd = txs.reduce((acc, t) => acc + Number(t.amount_usd || 0), 0).toFixed(4);
-            const avgLat =
-              txs.length > 0
-                ? Math.round(txs.reduce((acc, t) => acc + t.latency_ms, 0) / txs.length)
-                : 0;
+            const txs = pubJson.transactions.filter((tx) => tx.status === "sandbox_settled");
             setTransactions(txs);
-            setSummary({ total_calls: txs.length, total_usd: totalUsd, avg_latency_ms: avgLat });
+            setDailySeries([]);
+            setSummary({ total_calls: 0, total_usd: "0.0000", avg_latency_ms: 0, simulated_calls: txs.length, non_mainnet_calls: 0 });
           }
         }
       }

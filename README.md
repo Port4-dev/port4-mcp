@@ -12,7 +12,7 @@ Port4 is an open-source, multi-tenant gateway for Stateless MCP (`2026-07-28`), 
 - Live app: https://port4.dev (`/dashboard`, `/docs`)
 - GitHub repo: https://github.com/Port4-dev/port4-mcp (Star on GitHub)
 - Machine-readable spec: https://port4.dev/llms.txt
-- CLI and IDE bridge: `npx port4-mcp` ([`packages/port4-mcp`](./packages/port4-mcp))
+- CLI and IDE bridge: `npx port4-mcp@1.1.0` ([`packages/port4-mcp`](./packages/port4-mcp))
 
 ---
 
@@ -153,17 +153,19 @@ Tenants can configure a primary payout wallet plus up to 10 additional chain wal
 
 ## CLI and Desktop IDE Bridge (`port4-mcp`)
 
+The npm examples below require the tagged 1.1.0 release to have been published. Before publication, use `node packages/port4-mcp/bin/port4-mcp.mjs` from this checkout. See the [release checklist](./docs/CLI_RELEASE.md).
+
 The official CLI package lives in [`packages/port4-mcp`](./packages/port4-mcp) (also linked at `./cli/port4-mcp.mjs`):
 
 ```bash
 # Inspect any Port4 MCP endpoint
-npx -y port4-mcp inspect https://port4.dev/mcp/demo
+npx -y port4-mcp@1.1.0 inspect https://port4.dev/mcp/demo
 
 # Run as a local STDIO-to-HTTP MCP bridge for Cursor, Claude Desktop, or Windsurf
-npx -y port4-mcp bridge --url https://port4.dev/mcp/demo --max-per-call-usd 0.05 --max-session-usd 1.00
+npx -y port4-mcp@1.1.0 bridge --url https://port4.dev/mcp/demo --max-per-call-usd 0.05 --max-session-usd 1.00
 
 # Manage tenants or import OpenAPI specs from CI using a scoped API key
-PORT4_API_KEY=p4_live_... npx -y port4-mcp tenants
+PORT4_API_KEY=p4_live_... npx -y port4-mcp@1.1.0 tenants
 ```
 
 ---
@@ -171,11 +173,11 @@ PORT4_API_KEY=p4_live_... npx -y port4-mcp tenants
 ## Testing
 
 ```bash
-# Run TypeScript checks, 190 conformance tests, and CLI self-test
+# Build the SPA before running the verification suite (conformance checks dist/index.html).
+npm run build:web
 npm run test:all
 
 # Run local workerd + D1 + STDIO bridge end-to-end tests
-npm run build:web
 npm run test:e2e
 ```
 
